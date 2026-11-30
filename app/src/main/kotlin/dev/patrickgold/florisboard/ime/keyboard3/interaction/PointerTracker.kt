@@ -36,12 +36,17 @@ import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastFold
 import androidx.compose.ui.util.fastForEach
+import de.teamknowledge.myboard.ime.SpacebarSwipeConfig
+import de.teamknowledge.myboard.ime.SpacebarSwipeHandler
+import de.teamknowledge.myboard.ime.SpacebarSwipeMoveResult
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
+import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.ImeController
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
 import dev.patrickgold.florisboard.ime.keyboard3.touch.InputShiftState
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchKey
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchKeyboard
+import dev.patrickgold.florisboard.ime.text.gestures.SwipeAction
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +65,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.k3lp.model.K3Model
 import org.k3lp.model.layer.K3LayerId
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.time.Duration
 
@@ -114,8 +120,13 @@ class PointerTracker(
     val interactionController: InteractionController,
     val showSimplePopups: Boolean,
     val peekDistanceSqMin: Float,
+    // MYBOARD-TEMP: Spacebar cursor-swipe until upstream implements keyboard3 swipe gestures
+    spacebarSwipeConfig: SpacebarSwipeConfig = SpacebarSwipeConfig.Disabled,
 ) {
     private val mutationGuard = Mutex()
+
+    // MYBOARD-TEMP:
+    private val spacebarSwipeHandler = SpacebarSwipeHandler(spacebarSwipeConfig)
 
     val trackedPeekPointer: StateFlow<TrackedPointer.Peek?>
         field = MutableStateFlow(null)
@@ -184,6 +195,13 @@ class PointerTracker(
             )
             interactionController.performFeedback(InteractionKind.KeyPress)
         } else {
+            // MYBOARD-TEMP: Track spacebar pointer for horizontal cursor swipe
+            spacebarSwipeHandler.onDown(
+                pointerId = down.id.value,
+                x = down.position.x,
+                y = down.position.y,
+                isSpaceKey = downKey.attrs.output == InteractionTimingOptions.ASCII_SPACE,
+            )
             trackedOutputPointer.value = TrackedPointer.Output(
                 id = down.id,
                 down = down,
@@ -299,6 +317,25 @@ class PointerTracker(
                         longPress = longPress.copy(extendedFocusedIndex = newFocusedIndex),
                     )
                 }
+            } else {
+                // MYBOARD-TEMP: Spacebar horizontal cursor swipe
+                val swipeResult = spacebarSwipeHandler.onMove(move.id.value, move.position.x, move.position.y)
+                if (swipeResult is SpacebarSwipeMoveResult.Active) {
+                    if (swipeResult.justActivated) {
+                        trackedPointer.longPress.extendedJob?.cancel()
+                        trackedPointer.repeatJob?.cancel()
+                    }
+                    if (swipeResult.cursorDelta != 0) {
+                        val action = if (swipeResult.cursorDelta > 0) ImeActions.ArrowRight else ImeActions.ArrowLeft
+                        imeController.updateState {
+                            repeat(abs(swipeResult.cursorDelta)) { emit(action) }
+                        }
+                        interactionController.performFeedback(
+                            InteractionKind.TextHandleMove,
+                            InteractionTimingOptions.ASCII_SPACE,
+                        )
+                    }
+                }
             }
         }
     }
@@ -324,8 +361,11 @@ class PointerTracker(
         trackedOutputPointer.value?.takeIf { it.id == up.id }?.let { trackedPointer ->
             trackedPointer.longPress.extendedJob?.cancel()
             trackedPointer.repeatJob?.cancel()
+            // MYBOARD-TEMP: Suppress normal space emission if spacebar cursor swipe occurred
+            val consumedBySpacebarSwipe = spacebarSwipeHandler.onUp(up.id.value)
             imeController.updateState {
                 val output = when {
+                    consumedBySpacebarSwipe -> null
                     trackedPointer.downKey == trackedMultiTapSeq.value?.touchKey -> null
                     trackedPointer.longPress.shouldShowExtendedPopup() -> {
                         trackedPointer.longPress.extendedKeys.getOrNull(trackedPointer.longPress.extendedFocusedIndex)
@@ -391,6 +431,8 @@ class PointerTracker(
 
     private suspend fun cancelOutput() {
         cancelMultiTap()
+        // MYBOARD-TEMP:
+        spacebarSwipeHandler.reset()
         val trackedPointer = trackedOutputPointer.getAndUpdate { null } ?: return
         trackedPointer.longPress.extendedJob?.cancel()
         trackedPointer.repeatJob?.cancel()
@@ -449,8 +491,27 @@ fun rememberPointerTracker(
     // TODO make configurable
     val peekDistanceSqMin = with(density) { 30.dp.toPx().pow(2) }
 
-    val pointerTracker = remember(touchKeyboard, showSimplePopups) {
-        PointerTracker(touchKeyboard, imeController, interactionController, showSimplePopups, peekDistanceSqMin)
+    // MYBOARD-TEMP: Spacebar cursor-swipe config from existing gesture preferences
+    val swipeDistanceThresholdDp by prefs.gestures.swipeDistanceThreshold.collectAsState()
+    val spaceBarSwipeLeft by prefs.gestures.spaceBarSwipeLeft.collectAsState()
+    val spaceBarSwipeRight by prefs.gestures.spaceBarSwipeRight.collectAsState()
+    val spacebarSwipeConfig = with(density) {
+        SpacebarSwipeConfig.fromThresholdPx(
+            thresholdPx = swipeDistanceThresholdDp.dp.toPx(),
+            enabledLeft = spaceBarSwipeLeft == SwipeAction.MOVE_CURSOR_LEFT,
+            enabledRight = spaceBarSwipeRight == SwipeAction.MOVE_CURSOR_RIGHT,
+        )
+    }
+
+    val pointerTracker = remember(touchKeyboard, showSimplePopups, spacebarSwipeConfig) {
+        PointerTracker(
+            touchKeyboard,
+            imeController,
+            interactionController,
+            showSimplePopups,
+            peekDistanceSqMin,
+            spacebarSwipeConfig,
+        )
     }
 
     return pointerTracker
