@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Explicitly forbid INTERNET permission (even if pulled in by any transitive dependency) -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove"/>
+
     <!-- Permission needed to vibrate if the user has key press vibration enabled -->
     <uses-permission android:name="android.permission.VIBRATE"/>
 
