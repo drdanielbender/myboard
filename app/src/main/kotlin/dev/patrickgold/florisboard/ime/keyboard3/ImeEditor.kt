@@ -25,11 +25,14 @@ import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import de.teamknowledge.myboard.ime.MinimalTextEdit
+import de.teamknowledge.myboard.ime.MinimalTextEditPlanner
 import dev.patrickgold.florisboard.FlorisApplication
 import dev.patrickgold.florisboard.ime.clipboard.provider.ClipboardFileStorage
 import dev.patrickgold.florisboard.ime.clipboard.provider.ClipboardItem
 import dev.patrickgold.florisboard.ime.editor.FlorisEditorInfo
 import dev.patrickgold.florisboard.ime.editor.ImeOptions
+import org.k3lp.runtime.K3Content
 import org.k3lp.runtime.K3Editor
 import org.k3lp.runtime.K3SurroundingText
 import org.k3lp.runtime.K3TextRange
@@ -41,6 +44,20 @@ open class ImeEditor(
     val ic: WeakReference<InputConnection>,
     val info: FlorisEditorInfo,
 ) : K3Editor {
+    // MYBOARD-TEMP: Track pre-edit K3Content so replaceText can emit minimal InputConnection edits
+    // until upstream k3lp provides insertAtSelection() / deleteAroundSelection().
+    @PublishedApi
+    internal var previousContentForEdit: K3Content? = null
+
+    inline fun withPreviousContent(content: K3Content, block: () -> Unit) {
+        previousContentForEdit = content
+        try {
+            block()
+        } finally {
+            previousContentForEdit = null
+        }
+    }
+
     fun getSurroundingText(charsBefore: Int, charsAfter: Int): K3SurroundingText {
         val ic = ic.get() ?: return K3SurroundingText.Empty
         // TODO maybe use eet for getSurroundingText??
@@ -76,12 +93,40 @@ open class ImeEditor(
         newComposition: K3TextRange?,
     ) {
         val ic = ic.get() ?: return
+        // MYBOARD-TEMP: Apply minimal InputConnection diff to avoid full-prefix rewrites
+        // stretching SPAN_EXCLUSIVE_EXCLUSIVE ReplacementSpan/ImageSpan emoji spans.
+        val edit = MinimalTextEditPlanner.plan(
+            previousContent = previousContentForEdit,
+            range = range,
+            text = text,
+            newSelection = newSelection,
+        )
         ic.beginBatchEdit()
-        ic.setComposingRegion(range.first, range.last + 1)
-        ic.commitText(text, 1)
-        ic.setSelection(newSelection.start, newSelection.end)
-        setComposition(newComposition)
-        ic.endBatchEdit()
+        try {
+            when (edit) {
+                is MinimalTextEdit.InsertAtCursor -> {
+                    ic.finishComposingText()
+                    ic.commitText(edit.text, 1)
+                }
+                is MinimalTextEdit.DeleteBeforeCursor -> {
+                    ic.finishComposingText()
+                    ic.deleteSurroundingText(edit.charsBefore, 0)
+                }
+                is MinimalTextEdit.ReplaceRange -> {
+                    ic.setComposingRegion(edit.start, edit.endExclusive)
+                    ic.commitText(edit.text, 1)
+                    ic.setSelection(newSelection.start, newSelection.end)
+                }
+                is MinimalTextEdit.NoOp -> {
+                    if (edit.updateSelection) {
+                        ic.setSelection(newSelection.start, newSelection.end)
+                    }
+                }
+            }
+            setComposition(newComposition)
+        } finally {
+            ic.endBatchEdit()
+        }
     }
 
     fun deleteSurroundingText(charsBefore: Int, charsAfter: Int) {

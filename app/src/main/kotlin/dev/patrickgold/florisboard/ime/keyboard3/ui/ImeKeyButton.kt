@@ -35,6 +35,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import de.teamknowledge.myboard.ime.awaitUpOrCancellationWithTolerance
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.InteractionKind
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.LocalInteractionController
@@ -133,7 +134,9 @@ fun ImeKeyButton(
                             }
                         }
                     } else null
-                    val up = waitForUpOrCancellation()
+                    // MYBOARD-TEMP: Use generous touch-out-of-bounds tolerance so compact buttons
+                    // like the emoji picker Backspace don't silently drop taps on slight thumb drift.
+                    val up = awaitUpOrCancellationWithTolerance()
                     repeatJob?.cancel()
                     scope.launch {
                         imeController.updateState {

@@ -22,6 +22,7 @@ import android.text.TextUtils
 import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.staticCompositionLocalOf
+import de.teamknowledge.myboard.ime.BackspaceContextHelper
 import dev.patrickgold.florisboard.FlorisImeService
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.ImeUiMode
@@ -317,7 +318,10 @@ class ImeController(
         }
 
         override fun emitText(value: K3String) {
-            super.emitText(value)
+            // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
+            state.editor.withPreviousContent(state.content) {
+                super.emitText(value)
+            }
             expectedContentQueue.push(state.content)
             reevaluateInputShiftState()
         }
@@ -428,7 +432,28 @@ class ImeController(
         }
 
         override fun emitBackspace() {
-            super.emitBackspace()
+            // MYBOARD-TEMP: Refresh surrounding text if running low while offset > 0 so backspace
+            // never stalls after exhausting the initial 20/50-char textBefore buffer.
+            if (BackspaceContextHelper.needsContextRefresh(state.content)) {
+                val refreshed = BackspaceContextHelper.sanitizeRefreshedSurrounding(
+                    selection = state.content.selection,
+                    surrounding = state.editor.getSurroundingText(50, 10),
+                )
+                if (refreshed.textBefore.length > state.content.surroundingText.textBefore.length) {
+                    resetContent(state.content.selection, refreshed)
+                }
+            }
+            if (state.content.selection.isCollapsed() &&
+                state.content.surroundingText.textBefore.isEmpty() &&
+                (state.content.selection.min > 0 || state.editor.info.isRawInputEditor)
+            ) {
+                state.editor.deleteSurroundingText(charsBefore = 1, charsAfter = 0)
+                return
+            }
+            // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
+            state.editor.withPreviousContent(state.content) {
+                super.emitBackspace()
+            }
             expectedContentQueue.push(state.content)
         }
 
