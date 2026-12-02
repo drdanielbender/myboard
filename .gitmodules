@@ -1,0 +1,4 @@
+[submodule "lib/myboard-llm/third_party/llama.cpp"]
+	path = lib/myboard-llm/third_party/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git
+	shallow = true

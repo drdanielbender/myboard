@@ -215,6 +215,7 @@ dependencies {
     implementation(projects.lib.android)
     implementation(projects.lib.compose)
     implementation(projects.lib.kotlin)
+    implementation(projects.lib.myboardLlm)
     implementation(projects.lib.native)
     implementation(projects.lib.snygg)
 
