@@ -16,15 +16,20 @@
 
 package dev.patrickgold.florisboard.ime.smartbar
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -33,11 +38,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.isUnspecified
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.LocalInteractionController
@@ -56,6 +67,7 @@ import org.florisboard.lib.snygg.ui.SnyggIcon
 import org.florisboard.lib.snygg.ui.SnyggRow
 import org.florisboard.lib.snygg.ui.SnyggSpacer
 import org.florisboard.lib.snygg.ui.SnyggText
+import org.florisboard.lib.snygg.ui.rememberSnyggThemeQuery
 import kotlin.time.Duration
 
 val CandidatesRowScrollbarHeight = 2.dp
@@ -152,6 +164,7 @@ private fun CandidateItem(
 ) {
     var isPressed by remember { mutableStateOf(false) }
 
+    val isAutoCommitHighlight = candidate.isEligibleForAutoCommit && candidate !is ClipboardSuggestionCandidate
     val elementName = if (candidate is ClipboardSuggestionCandidate) {
         FlorisImeUi.SmartbarCandidateClip
     } else {
@@ -159,12 +172,26 @@ private fun CandidateItem(
     }.elementName
     val attributes = mapOf("auto-commit" to if (candidate.isEligibleForAutoCommit) 1 else 0)
     val selector = if (isPressed) SnyggSelector.PRESSED else SnyggSelector.NONE
+    // MYBOARD-TEMP: Highlight the candidate that Space will auto-accept (upstream themes lack [auto-commit=1] rules).
+    val wordStyle = rememberSnyggThemeQuery(elementName, attributes, selector)
+    val highlightFg = wordStyle.foreground().takeUnless { it.isUnspecified } ?: Color.Unspecified
+    val highlightShape = RoundedCornerShape(8.dp)
+    val highlightModifier = if (isAutoCommitHighlight && highlightFg != Color.Unspecified) {
+        Modifier
+            .padding(horizontal = 2.dp, vertical = 4.dp)
+            .clip(highlightShape)
+            .background(highlightFg.copy(alpha = 0.14f), highlightShape)
+            .border(1.dp, highlightFg.copy(alpha = 0.35f), highlightShape)
+    } else {
+        Modifier
+    }
 
     SnyggRow(
         elementName = elementName,
         attributes = attributes,
         selector = selector,
         modifier = modifier
+            .then(highlightModifier)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
@@ -205,12 +232,25 @@ private fun CandidateItem(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SnyggText(
-                elementName = "$elementName-text",
-                attributes = attributes,
-                selector = selector,
-                text = candidate.text.toString(),
-            )
+            if (isAutoCommitHighlight) {
+                // MYBOARD-TEMP: Render auto-accepted candidate in Bold for clear pOLED & E Ink visibility.
+                Text(
+                    text = candidate.text.toString(),
+                    color = highlightFg,
+                    fontSize = wordStyle.fontSize().takeUnless { it.value.isNaN() } ?: 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+            } else {
+                SnyggText(
+                    elementName = "$elementName-text",
+                    attributes = attributes,
+                    selector = selector,
+                    text = candidate.text.toString(),
+                )
+            }
             if (candidate.secondaryText != null) {
                 SnyggText(
                     elementName = "$elementName-secondary-text",

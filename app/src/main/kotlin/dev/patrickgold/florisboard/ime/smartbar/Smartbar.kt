@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.unit.dp
+import de.teamknowledge.myboard.settings.MyboardAiPreferenceStore
 import dev.patrickgold.florisboard.R
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
@@ -143,6 +144,7 @@ fun Smartbar() {
 @Composable
 private fun SmartbarMainRow(modifier: Modifier = Modifier) {
     val prefs by FlorisPreferenceStore
+    val myboardAiPrefs by MyboardAiPreferenceStore
     val context = LocalContext.current
     val imeController = LocalImeController.current
     val nlpManager by context.nlpManager()
@@ -151,7 +153,8 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
     val imeState by imeController.activeState.collectAsState()
     val inlineSuggestions by NlpInlineAutofill.suggestions.collectAsState()
     LaunchedEffect(inlineSuggestions) {
-        nlpManager.autoExpandCollapseSmartbarActions(null, inlineSuggestions)
+        // MYBOARD-TEMP: Pass activeCandidates so inline suggestion updates preserve Smartbar state.
+        nlpManager.autoExpandCollapseSmartbarActions(nlpManager.activeCandidates, inlineSuggestions)
     }
     val shouldShowInlineSuggestionsUi = AndroidVersion.ATLEAST_API30_R && inlineSuggestions.isNotEmpty()
 
@@ -176,7 +179,10 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
                     }
                 }
                 scope.launch {
-                    prefs.smartbar.sharedActionsExpanded.set(!sharedActionsExpanded)
+                    val nextExpanded = !sharedActionsExpanded
+                    // MYBOARD-TEMP: Persist user's explicit collapsed/unfolded Smartbar preference.
+                    myboardAiPrefs.smartbarActionsUserUnfolded.set(nextExpanded)
+                    prefs.smartbar.sharedActionsExpanded.set(nextExpanded)
                 }
             },
             modifier = Modifier.sizeIn(maxHeight = FlorisImeSizing.smartbarHeight).aspectRatio(1f)
