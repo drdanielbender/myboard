@@ -16,7 +16,7 @@ Upstream FlorisBoard `main` is actively rewriting the core IME engine (`keyboard
 1. **Isolate myboard code**: Place all myboard-specific features (transformer word prediction/correction, on-device voice transcription, fine-tuning dataset capture, custom settings/export UI, native ML runtimes) in dedicated packages (`de.teamknowledge.myboard.*`) or dedicated Gradle modules (e.g., `:lib:myboard-*` included via `settings.gradle.kts`).
 2. **Keep upstream touchpoints thin**: Only add minimal, well-delimited hook-ins inside upstream FlorisBoard files (such as `ImeController`, `NlpManager`, `ImeUiMode`, `ImeActions`, `PointerTracker`, and settings navigation). Prefer delegating immediately into myboard classes/interfaces rather than putting business logic inline in upstream files.
 3. **Avoid gratuitous edits to upstream files**: Do not reformat, refactor, or rename upstream code outside the exact lines required for a hook-in (e.g., override `floris_app_name` in `strings_dont_translate.xml` rather than editing 30+ Crowdin translation files).
-4. **Mark temporary `keyboard3` workarounds**: If adding a temporary patch for an upstream-missing `keyboard3` feature (e.g., spacebar cursor swipe in `PointerTracker`), keep it self-contained and mark it clearly with a `// MYBOARD-TEMP:` comment so it can be cleanly removed once upstream implements it.
+4. **Mark temporary `keyboard3` workarounds**: If adding a temporary patch for an upstream-missing `keyboard3` feature (e.g., spacebar cursor swipe in `PointerTracker`), keep it self-contained and mark it clearly with a `// MYBOARD-TEMP:` comment so it can be cleanly removed once upstream implements it. Document every `// MYBOARD-TEMP:` patch and its exact removal condition in `UPSTREAM_PATCHES.md`, and consult `UPSTREAM_PATCHES.md` whenever merging or rebasing upstream `main`.
 
 ## Privacy & Offline Invariants
 
@@ -28,3 +28,4 @@ Upstream FlorisBoard `main` is actively rewriting the core IME engine (`keyboard
 
 - Targets `arm64-v8a` in `lib/native/build.gradle.kts` for local builds.
 - Uses FlorisBoard `main`'s toolchain (`buildTools 36.0.0`, `NDK 29`, `CMake 4.1.2+`, `Rust 1.93`).
+- Use `ANDROID_USER_HOME=$HOME/.android` when building debug APKs so Gradle signs with `$HOME/.android/debug.keystore` (matching installed devices).
