@@ -134,6 +134,28 @@ open class ImeEditor(
         ic.deleteSurroundingText(charsBefore, charsAfter)
     }
 
+    // MYBOARD-TEMP: Atomic replacement around cursor for suggestion completions, space auto-commit,
+    // and 1-step backspace revert until upstream keyboard3 implements emitCompletion natively.
+    fun replaceAroundCursor(charsBefore: Int, charsAfter: Int, replacement: String) {
+        val ic = ic.get() ?: return
+        ic.beginBatchEdit()
+        try {
+            ic.finishComposingText()
+            if (charsBefore > 0 || charsAfter > 0) {
+                ic.deleteSurroundingText(charsBefore, charsAfter)
+            }
+            if (replacement.isNotEmpty()) {
+                ic.commitText(replacement, 1)
+            }
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    fun replaceBeforeCursor(charsBefore: Int, replacement: String) {
+        replaceAroundCursor(charsBefore = charsBefore, charsAfter = 0, replacement = replacement)
+    }
+
     fun performClipboardCopy(): Boolean {
         val ic = ic.get() ?: return false
         return ic.performContextMenuAction(android.R.id.copy)

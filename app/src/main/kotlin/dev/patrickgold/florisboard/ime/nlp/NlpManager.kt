@@ -19,6 +19,19 @@ package dev.patrickgold.florisboard.ime.nlp
 import android.content.Context
 import android.os.SystemClock
 import android.util.LruCache
+import de.teamknowledge.myboard.llm.MyboardLlmClient
+import de.teamknowledge.myboard.nlp.AutoCommitDecision
+import de.teamknowledge.myboard.nlp.AutoCommitMode
+import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
+import de.teamknowledge.myboard.nlp.CandidateScoreFusion
+import de.teamknowledge.myboard.nlp.MyboardAiRuntimeConfig
+import de.teamknowledge.myboard.nlp.MyboardModelRepository
+import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
+import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
+import de.teamknowledge.myboard.nlp.MyboardTextContext
+import de.teamknowledge.myboard.nlp.MyboardTransformerSuggestionProvider
+import de.teamknowledge.myboard.nlp.SmartbarSwitchPolicy
+import de.teamknowledge.myboard.settings.MyboardAiPreferenceStore
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.clipboardManager
 import dev.patrickgold.florisboard.ime.clipboard.provider.ClipboardItem
@@ -26,6 +39,7 @@ import dev.patrickgold.florisboard.ime.clipboard.provider.ItemType
 import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiSuggestionProvider
 import dev.patrickgold.florisboard.ime.nlp.latin.LatinLanguageProvider
+import dev.patrickgold.florisboard.ime.text.key.KeyVariation
 import dev.patrickgold.florisboard.inferFlorisApplication
 import dev.patrickgold.florisboard.lib.util.NetworkUtils
 import dev.patrickgold.florisboard.subtypeManager
@@ -52,6 +66,7 @@ class NlpManager(context: Context) {
     private val blankStrRegex = Regex(BLANK_STR_PATTERN)
 
     private val prefs by FlorisPreferenceStore
+    private val myboardAiPrefs by MyboardAiPreferenceStore
     val appContext = context.inferFlorisApplication()
     val imeController = appContext.imeController
     private val clipboardManager by context.clipboardManager()
@@ -60,9 +75,30 @@ class NlpManager(context: Context) {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val clipboardSuggestionProvider = ClipboardSuggestionProvider(context)
     private val emojiSuggestionProvider = EmojiSuggestionProvider(context)
+    val myboardLlmClient = MyboardLlmClient(context)
+    private val myboardModelRepo = MyboardModelRepository(context)
+    private val autoCommitRevertTracker = AutoCommitRevertTracker()
+    val myboardTransformerProvider: MyboardTransformerSuggestionProvider = MyboardTransformerSuggestionProvider(
+        context = context,
+        llmBackend = myboardLlmClient,
+        configProvider = ::snapshotMyboardAiConfig,
+        onRefinedCandidates = { epoch, refined ->
+            if (!isCurrentSessionPrivate() && myboardTransformerProvider.isCurrentEpoch(epoch)) {
+                val reqTime = SystemClock.uptimeMillis()
+                scope.launch {
+                    internalSuggestionsGuard.withLock {
+                        if (myboardTransformerProvider.isCurrentEpoch(epoch) && internalSuggestions.first <= reqTime) {
+                            internalSuggestions = reqTime to refined
+                        }
+                    }
+                }
+            }
+        },
+    )
     private val providers = guardedByLock {
         mapOf(
             LatinLanguageProvider.ProviderId to ProviderInstanceWrapper(LatinLanguageProvider(context)),
+            MyboardTransformerSuggestionProvider.ProviderId to ProviderInstanceWrapper(myboardTransformerProvider),
             //HanShapeBasedLanguageProvider.ProviderId to ProviderInstanceWrapper(HanShapeBasedLanguageProvider(context)),
         )
     }
@@ -101,6 +137,147 @@ class NlpManager(context: Context) {
         subtypeManager.activeSubtypeFlow.collectLatestIn(scope) { subtype ->
             preload(subtype)
         }
+        myboardAiPrefs.enabled.asFlow().collectLatestIn(scope) {
+            assembleCandidates()
+        }
+        myboardAiPrefs.autoCommitEnabled.asFlow().collectLatestIn(scope) {
+            assembleCandidates()
+        }
+        myboardAiPrefs.autoAcceptMostLikelyWord.asFlow().collectLatestIn(scope) {
+            assembleCandidates()
+        }
+        imeController.myboardSuggestionBridge = createMyboardSuggestionBridge()
+        scope.launch {
+            myboardTransformerProvider.preload(subtypeManager.activeSubtype)
+        }
+    }
+
+    private fun isCurrentSessionPrivate(): Boolean {
+        return MyboardPrivacyGate.isPrivateOrSensitive(imeController.snapshotState())
+    }
+
+    private fun snapshotMyboardAiConfig(): MyboardAiRuntimeConfig {
+        val activeName = runCatching { myboardAiPrefs.activeModelFileName.get() }.getOrDefault("")
+        val modelPath = if (activeName.isNotBlank()) {
+            myboardModelRepo.getModelFile(activeName)?.absolutePath
+        } else {
+            null
+        }
+        return MyboardAiRuntimeConfig(
+            enabled = runCatching { myboardAiPrefs.enabled.get() }.getOrDefault(true),
+            activeModelPath = modelPath,
+            autoCommitEnabled = runCatching { myboardAiPrefs.autoCommitEnabled.get() }.getOrDefault(true),
+            autoAcceptMostLikelyWord = runCatching { myboardAiPrefs.autoAcceptMostLikelyWord.get() }.getOrDefault(false),
+            nThreads = runCatching { myboardAiPrefs.threads.get() }.getOrDefault(2),
+            nCtx = runCatching { myboardAiPrefs.contextTokens.get() }.getOrDefault(256),
+            idleUnloadSeconds = runCatching { myboardAiPrefs.idleUnloadSeconds.get() }.getOrDefault(60),
+            debounceMs = runCatching { myboardAiPrefs.debounceMs.get().toLong() }.getOrDefault(105L),
+        )
+    }
+
+    fun clearMlKvCache() {
+        myboardTransformerProvider.onPrivateSessionEntered()
+    }
+
+    fun onFinishInputView() {
+        clearSuggestions()
+        myboardTransformerProvider.onFinishInputView()
+    }
+
+    private fun createMyboardSuggestionBridge(): MyboardSuggestionBridge = object : MyboardSuggestionBridge {
+        override fun onContentChanged(content: K3Content, isPrivate: Boolean) {
+            if (isPrivate) {
+                clearSuggestions()
+                clearMlKvCache()
+                return
+            }
+            if (!isSuggestionOn()) {
+                if (activeCandidates.isNotEmpty()) clearSuggestions()
+                return
+            }
+            suggest(subtypeManager.activeSubtype, content)
+        }
+
+        override fun onPrivateSessionEntered() {
+            clearSuggestions()
+            clearMlKvCache()
+        }
+
+        override fun onFinishInputView() {
+            this@NlpManager.onFinishInputView()
+        }
+
+        override fun evaluateAutoCommit(content: K3Content, isPrivate: Boolean): AutoCommitDecision? {
+            if (isPrivate || !isSuggestionOn()) return null
+            if (imeController.snapshotState().flags.keyVariation == KeyVariation.EMAIL_ADDRESS) return null
+            val config = snapshotMyboardAiConfig()
+            val mode = config.autoCommitMode
+            if (!config.enabled || mode == AutoCommitMode.OFF) return null
+            val parsed = MyboardTextContext.parse(content) ?: return null
+            if (parsed.currentWord.isEmpty() || parsed.isCursorInsideWord) return null
+            val allowOffensive = !prefs.suggestion.blockPossiblyOffensive.get()
+            val isValid = myboardTransformerProvider.isProtectedValidWord(
+                word = parsed.currentWord,
+                precedingContext = parsed.precedingContext,
+                allowPossiblyOffensive = allowOffensive,
+            )
+            val chosen = autoCommitRevertTracker.selectAutoCommitCandidate(
+                typedWord = parsed.currentWord,
+                candidates = activeCandidates,
+                isTypedWordValidInDict = isValid,
+                autoCommitEnabled = config.autoCommitEnabled,
+                mode = mode,
+                precedingContext = parsed.precedingContext,
+            ) ?: return null
+            return AutoCommitDecision(
+                originalWord = parsed.currentWord,
+                committedWord = chosen.text.toString(),
+                candidate = chosen,
+            )
+        }
+
+        override fun recordAutoCommit(
+            originalWord: String,
+            committedWord: String,
+            trailingSeparator: String,
+            endCursorOffset: Int,
+            candidate: SuggestionCandidate,
+        ) {
+            autoCommitRevertTracker.recordAutoCommit(
+                originalWord = originalWord,
+                committedWord = committedWord,
+                trailingSeparator = trailingSeparator,
+                endCursorOffset = endCursorOffset,
+                candidate = candidate,
+            )
+        }
+
+        override fun consumeBackspaceRevert(content: K3Content): AutoCommitRevertTracker.RevertAction? {
+            return autoCommitRevertTracker.consumeRevert(content)
+        }
+
+        override fun clearPendingRevert() {
+            autoCommitRevertTracker.clearPendingRevert()
+        }
+
+        override fun resetAutoCommitSession() {
+            autoCommitRevertTracker.resetSession()
+        }
+
+        override fun notifyCandidateAccepted(candidate: SuggestionCandidate) {
+            if (candidate.secondaryText?.toString() == AutoCommitRevertTracker.VERBATIM_KEEP_LABEL) {
+                autoCommitRevertTracker.suppressWord(candidate.text.toString())
+            }
+            scope.launch {
+                candidate.sourceProvider?.notifySuggestionAccepted(subtypeManager.activeSubtype, candidate)
+            }
+        }
+
+        override fun notifyCandidateReverted(candidate: SuggestionCandidate) {
+            scope.launch {
+                candidate.sourceProvider?.notifySuggestionReverted(subtypeManager.activeSubtype, candidate)
+            }
+        }
     }
 
     /**
@@ -129,6 +306,10 @@ class NlpManager(context: Context) {
     }
 
     private suspend fun getSuggestionProvider(subtype: Subtype): SuggestionProvider {
+        val aiEnabled = runCatching { myboardAiPrefs.enabled.get() }.getOrDefault(true)
+        if (aiEnabled && subtype.nlpProviders.suggestion == LatinLanguageProvider.ProviderId) {
+            return myboardTransformerProvider
+        }
         return providers.withLock { it[subtype.nlpProviders.suggestion] }?.provider as? SuggestionProvider
             ?: FallbackNlpProvider
     }
@@ -165,7 +346,7 @@ class NlpManager(context: Context) {
             followingWords = followingWords,
             maxSuggestionCount = maxSuggestionCount,
             allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-            isPrivateSession = false// TODO keyboardManager.activeState.isIncognitoMode,
+            isPrivateSession = isCurrentSessionPrivate(),
         )
     }
 
@@ -188,11 +369,18 @@ class NlpManager(context: Context) {
 
     fun isSuggestionOn(): Boolean =
         prefs.suggestion.enabled.get()
+            || runCatching { myboardAiPrefs.enabled.get() }.getOrDefault(false)
             || prefs.emoji.suggestionEnabled.get()
             || providerForcesSuggestionOn(subtypeManager.activeSubtype)
 
     fun suggest(subtype: Subtype, content: K3Content) {
         val reqTime = SystemClock.uptimeMillis()
+        val isPrivate = isCurrentSessionPrivate()
+        if (isPrivate) {
+            myboardTransformerProvider.onPrivateSessionEntered()
+            clearSuggestions()
+            return
+        }
         scope.launch {
             val emojiSuggestions = when {
                 prefs.emoji.suggestionEnabled.get() -> {
@@ -201,7 +389,7 @@ class NlpManager(context: Context) {
                         content = content,
                         maxCandidateCount = prefs.emoji.suggestionCandidateMaxCount.get(),
                         allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = false // TODO keyboardManager.activeState.isIncognitoMode,
+                        isPrivateSession = isPrivate,
                     )
                 }
                 else -> emptyList()
@@ -216,12 +404,12 @@ class NlpManager(context: Context) {
                         content = content,
                         maxCandidateCount = 8,
                         allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = false // TODO keyboardManager.activeState.isIncognitoMode,
+                        isPrivateSession = isPrivate,
                     )
                 }
             }
             internalSuggestionsGuard.withLock {
-                if (internalSuggestions.first < reqTime) {
+                if (internalSuggestions.first <= reqTime) {
                     internalSuggestions = reqTime to buildList {
                         addAll(emojiSuggestions)
                         addAll(suggestions)
@@ -274,14 +462,16 @@ class NlpManager(context: Context) {
 
     private fun assembleCandidates() {
         runBlocking {
-            val candidates = when {
+            val isPrivate = isCurrentSessionPrivate()
+            val rawCandidates = when {
+                isPrivate -> emptyList()
                 isSuggestionOn() -> {
                     clipboardSuggestionProvider.suggest(
                         subtype = Subtype.DEFAULT,
                         content = imeController.snapshotState().content,
                         maxCandidateCount = 8,
                         allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = false // TODO keyboardManager.activeState.isIncognitoMode,
+                        isPrivateSession = isPrivate,
                     ).ifEmpty {
                         buildList {
                             internalSuggestionsGuard.withLock {
@@ -292,26 +482,60 @@ class NlpManager(context: Context) {
                 }
                 else -> emptyList()
             }
-            activeCandidates = candidates
-            autoExpandCollapseSmartbarActions(candidates, NlpInlineAutofill.suggestions.value)
+            val candidates = annotateAutoCommitHighlight(rawCandidates)
+            val previous = activeCandidates
+            val visibleChanged = CandidateScoreFusion.hasVisibleTop3Changed(previous, candidates) ||
+                previous.isEmpty() != candidates.isEmpty()
+            if (visibleChanged) {
+                activeCandidates = candidates
+                autoExpandCollapseSmartbarActions(candidates, NlpInlineAutofill.suggestions.value)
+            }
         }
+    }
+
+    private fun annotateAutoCommitHighlight(candidates: List<SuggestionCandidate>): List<SuggestionCandidate> {
+        if (candidates.isEmpty()) return candidates
+        val config = snapshotMyboardAiConfig()
+        val snapshot = imeController.snapshotState()
+        val parsed = MyboardTextContext.parse(snapshot.content)
+        val effectiveMode = if (
+            snapshot.flags.keyVariation == KeyVariation.EMAIL_ADDRESS ||
+            parsed?.isCursorInsideWord == true
+        ) {
+            AutoCommitMode.OFF
+        } else {
+            config.autoCommitMode
+        }
+        val typedWord = parsed?.currentWord.orEmpty()
+        val precedingContext = parsed?.precedingContext.orEmpty()
+        val allowOffensive = !prefs.suggestion.blockPossiblyOffensive.get()
+        val isValid = typedWord.isNotEmpty() && myboardTransformerProvider.isProtectedValidWord(
+            word = typedWord,
+            precedingContext = precedingContext,
+            allowPossiblyOffensive = allowOffensive,
+        )
+        return autoCommitRevertTracker.annotateHighlight(
+            typedWord = typedWord,
+            candidates = candidates,
+            isTypedWordValidInDict = isValid,
+            mode = effectiveMode,
+            precedingContext = precedingContext,
+        )
     }
 
     fun autoExpandCollapseSmartbarActions(list1: List<*>?, list2: List<*>?) {
         if (!prefs.smartbar.enabled.get()) {// || !prefs.smartbar.sharedActionsAutoExpandCollapse.get()) {
             return
         }
-        // TODO: this is a mess and needs to be cleaned up in v0.5 with the NLP development
-        /*if (keyboardManager.inputEventDispatcher.isRepeatableCodeLastDown()
-            && !keyboardManager.inputEventDispatcher.isPressed(KeyCode.DELETE)
-            && !keyboardManager.inputEventDispatcher.isPressed(KeyCode.FORWARD_DELETE)
-            || keyboardManager.activeState.isActionsOverflowVisible
-        ) {
-            return // We do not auto switch if a repeatable action key was last pressed or if the actions overflow
-                   // menu is visible to prevent annoying UI changes
-        }*/
+        val effectiveList1 = list1 ?: activeCandidates
         val isSelection = imeController.snapshotState().content.selection.isNotCollapsed()
-        val isExpanded = list1.isNullOrEmpty() && list2.isNullOrEmpty() || isSelection
+        val hasSuggestions = effectiveList1.isNotEmpty() || !list2.isNullOrEmpty()
+        val userUnfolded = runCatching { myboardAiPrefs.smartbarActionsUserUnfolded.get() }.getOrDefault(false)
+        val isExpanded = SmartbarSwitchPolicy.shouldShowSharedActions(
+            userUnfolded = userUnfolded,
+            hasSuggestions = hasSuggestions,
+            hasSelection = isSelection,
+        )
         scope.launch {
             prefs.smartbar.sharedActionsExpandWithAnimation.set(false)
             prefs.smartbar.sharedActionsExpanded.set(isExpanded)

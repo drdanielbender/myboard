@@ -23,6 +23,10 @@ import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.staticCompositionLocalOf
 import de.teamknowledge.myboard.ime.BackspaceContextHelper
+import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
+import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
+import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
+import de.teamknowledge.myboard.nlp.MyboardTextContext
 import dev.patrickgold.florisboard.FlorisImeService
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.ImeUiMode
@@ -94,6 +98,8 @@ class ImeController(
     private val breakIterators = BreakIterators()
     private val expectedContentQueue = ExpectedContentQueue()
     private var emitInterceptor = AtomicReference<EmitInterceptor?>(null)
+    // MYBOARD-TEMP: Bridge to NlpManager/Myboard suggestion & auto-commit hooks.
+    var myboardSuggestionBridge: MyboardSuggestionBridge? = null
 
     val activeTouchModelOptions = combine<Any, TouchModelOptions>(
         prefs.keyboard.numberRow.asFlow(),
@@ -197,6 +203,9 @@ class ImeController(
     inner class UpdateImeStateScope(
         state: ImeState,
     ) : UpdateStateScope<ImeState, ImeEditor>(state) {
+        private val isPrivateSession: Boolean
+            get() = MyboardPrivacyGate.isPrivateOrSensitive(state)
+
         fun handleStartInputView(
             ic: WeakReference<InputConnection>,
             info: FlorisEditorInfo,
@@ -239,11 +248,28 @@ class ImeController(
                     newTouchLayerId = ImeLayerIds.Base
                 }
             }
+            val isIncognitoMode = when (prefs.suggestion.incognitoMode.get()) {
+                IncognitoMode.FORCE_OFF -> false
+                IncognitoMode.FORCE_ON -> true
+                IncognitoMode.DYNAMIC_ON_OFF -> {
+                    info.imeOptions.flagNoPersonalizedLearning ||
+                        prefs.suggestion.forceIncognitoModeFromDynamic.get()
+                }
+            }
+            // MYBOARD-TEMP: Fetch up to 384 chars preceding context when non-private for transformer KV sync.
+            val isPrivateStart = MyboardPrivacyGate.isPrivateOrSensitive(
+                isIncognitoMode = isIncognitoMode,
+                keyVariation = keyVariation,
+                inputVariation = info.inputAttributes.variation,
+                flagNoPersonalizedLearning = info.imeOptions.flagNoPersonalizedLearning,
+            )
+            val initialBeforeChars = if (isPrivateStart) 20 else MyboardTextContext.CONTEXT_CHARS_BEFORE
+            val initialAfterChars = if (isPrivateStart) 20 else MyboardTextContext.CONTEXT_CHARS_AFTER
             val initialSelection = info.initialSelection
             val initialSurrounding = K3SurroundingText(
-                textBefore = info.getInitialTextBeforeCursor(20)?.toString() ?: "",
+                textBefore = info.getInitialTextBeforeCursor(initialBeforeChars)?.toString() ?: "",
                 textSelected = info.getInitialSelectedText()?.toString() ?: "",
-                textAfter = info.getInitialTextAfterCursor(20)?.toString() ?: "",
+                textAfter = info.getInitialTextAfterCursor(initialAfterChars)?.toString() ?: "",
             )
 
             val rememberCapsLockState = prefs.typing.rememberCapsLockState.get() &&
@@ -283,19 +309,17 @@ class ImeController(
                                 info.inputAttributes.flagTextAutoCorrect
                         }
                     )
-                    .withIncognitoMode(
-                        when (prefs.suggestion.incognitoMode.get()) {
-                            IncognitoMode.FORCE_OFF -> false
-                            IncognitoMode.FORCE_ON -> true
-                            IncognitoMode.DYNAMIC_ON_OFF -> {
-                                info.imeOptions.flagNoPersonalizedLearning ||
-                                    prefs.suggestion.forceIncognitoModeFromDynamic.get()
-                            }
-                        }
-                    )
+                    .withIncognitoMode(isIncognitoMode)
             )
             resetContent(initialSelection, initialSurrounding)
             expectedContentQueue.clear()
+            // MYBOARD-TEMP: Reset auto-commit state and trigger initial suggestions (or flush on private field).
+            myboardSuggestionBridge?.resetAutoCommitSession()
+            if (isPrivateStart) {
+                myboardSuggestionBridge?.onPrivateSessionEntered()
+            } else {
+                myboardSuggestionBridge?.onContentChanged(state.content, isPrivate = false)
+            }
         }
 
         fun handleUpdateSelection(newSelection: K3TextRange) {
@@ -304,8 +328,13 @@ class ImeController(
                 flogDebug { "DEDUPLICATED!!1" }
                 return
             }
-            resetContent(newSelection, state.editor.getSurroundingText(50, 10))
+            // MYBOARD-TEMP: Fetch up to 384 chars preceding and 64 chars following context when non-private and refresh suggestions.
+            val beforeChars = if (isPrivateSession) 50 else MyboardTextContext.CONTEXT_CHARS_BEFORE
+            val afterChars = if (isPrivateSession) 10 else MyboardTextContext.CONTEXT_CHARS_AFTER
+            resetContent(newSelection, state.editor.getSurroundingText(beforeChars, afterChars))
             expectedContentQueue.push(state.content)
+            myboardSuggestionBridge?.clearPendingRevert()
+            myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
         }
 
         override fun emit(value: K3StringOrDescriptor) {
@@ -317,13 +346,48 @@ class ImeController(
             super.emit(value)
         }
 
+        // MYBOARD-TEMP: Shared word-boundary auto-commit executor (Space, punctuation, newline, Enter action).
+        private fun tryMyboardAutoCommit(trailingSeparator: String): Boolean {
+            if (state.editor.info.isRawInputEditor || isPrivateSession) return false
+            val decision = myboardSuggestionBridge?.evaluateAutoCommit(state.content, isPrivate = false)
+                ?: return false
+            val plan = MyboardTextContext.planReplaceBeforeCursor(
+                content = state.content,
+                charsToDelete = decision.originalWord.length,
+                textToInsert = decision.committedWord + trailingSeparator,
+            ) ?: return false
+            state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, plan.textToInsert)
+            resetContent(plan.newSelection, plan.newSurroundingText)
+            expectedContentQueue.push(state.content)
+            myboardSuggestionBridge?.recordAutoCommit(
+                originalWord = decision.originalWord,
+                committedWord = decision.committedWord,
+                trailingSeparator = trailingSeparator,
+                endCursorOffset = plan.newSelection.min,
+                candidate = decision.candidate,
+            )
+            myboardSuggestionBridge?.notifyCandidateAccepted(decision.candidate)
+            myboardSuggestionBridge?.onContentChanged(state.content, isPrivate = false)
+            return true
+        }
+
         override fun emitText(value: K3String) {
+            // MYBOARD-TEMP: Word-boundary auto-commit hook (Space, punctuation, newline) with 1-step revert tracking.
+            val rawText = value.toText()
+            if (AutoCommitRevertTracker.isAutoCommitTrigger(rawText, state.flags.keyVariation) &&
+                tryMyboardAutoCommit(trailingSeparator = rawText)
+            ) {
+                return
+            }
+            myboardSuggestionBridge?.clearPendingRevert()
             // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
             state.editor.withPreviousContent(state.content) {
                 super.emitText(value)
             }
             expectedContentQueue.push(state.content)
             reevaluateInputShiftState()
+            // MYBOARD-TEMP: Trigger hybrid suggestions after text emission.
+            myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
         }
 
         override fun emitDescriptor(descriptor: K3Descriptor) {
@@ -432,12 +496,33 @@ class ImeController(
         }
 
         override fun emitBackspace() {
+            // MYBOARD-TEMP: 1-step immediate backspace revert for space auto-commit.
+            if (!state.editor.info.isRawInputEditor) {
+                val revert = myboardSuggestionBridge?.consumeBackspaceRevert(state.content)
+                if (revert != null) {
+                    val plan = MyboardTextContext.planReplaceBeforeCursor(
+                        content = state.content,
+                        charsToDelete = revert.charsToDelete,
+                        textToInsert = revert.restoreText,
+                    )
+                    if (plan != null) {
+                        state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, plan.textToInsert)
+                        resetContent(plan.newSelection, plan.newSurroundingText)
+                        expectedContentQueue.push(state.content)
+                        revert.revertedCandidate?.let { myboardSuggestionBridge?.notifyCandidateReverted(it) }
+                        myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
+                        return
+                    }
+                }
+            }
             // MYBOARD-TEMP: Refresh surrounding text if running low while offset > 0 so backspace
             // never stalls after exhausting the initial 20/50-char textBefore buffer.
             if (BackspaceContextHelper.needsContextRefresh(state.content)) {
+                val refreshBefore = if (isPrivateSession) 50 else MyboardTextContext.CONTEXT_CHARS_BEFORE
+                val refreshAfter = if (isPrivateSession) 10 else MyboardTextContext.CONTEXT_CHARS_AFTER
                 val refreshed = BackspaceContextHelper.sanitizeRefreshedSurrounding(
                     selection = state.content.selection,
-                    surrounding = state.editor.getSurroundingText(50, 10),
+                    surrounding = state.editor.getSurroundingText(refreshBefore, refreshAfter),
                 )
                 if (refreshed.textBefore.length > state.content.surroundingText.textBefore.length) {
                     resetContent(state.content.selection, refreshed)
@@ -448,6 +533,7 @@ class ImeController(
                 (state.content.selection.min > 0 || state.editor.info.isRawInputEditor)
             ) {
                 state.editor.deleteSurroundingText(charsBefore = 1, charsAfter = 0)
+                myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
                 return
             }
             // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
@@ -455,6 +541,8 @@ class ImeController(
                 super.emitBackspace()
             }
             expectedContentQueue.push(state.content)
+            // MYBOARD-TEMP: Trigger hybrid suggestions after backspace.
+            myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
         }
 
         override fun emitEnter() {
@@ -486,6 +574,10 @@ class ImeController(
         }
 
         fun emitEnterAction(action: ImeOptions.Action) {
+            // MYBOARD-TEMP: Apply pending word auto-commit before Enter editor action (e.g., Send/Done).
+            if (AutoCommitRevertTracker.isAutoCommitTriggerOnEnterAction(state.flags.keyVariation)) {
+                tryMyboardAutoCommit(trailingSeparator = "")
+            }
             state.editor.performEditorAction(action)
         }
 
@@ -548,23 +640,19 @@ class ImeController(
         fun emitCompletion(candidate: SuggestionCandidate): Boolean {
             val text = candidate.text.toString()
             if (text.isEmpty() || state.editor.info.isRawInputEditor) return false
-//            val content = activeContent
-//            return if (content.composing.isValid) {
-//                phantomSpace.setActive(showComposingRegion = false, candidate = candidate)
-//                super.finalizeComposingText(text)
-//            } else {
-//                val isPhantomSpaceActive = phantomSpace.determine(text)
-//                phantomSpace.setActive(showComposingRegion = false, candidate = candidate)
-//                return if (isPhantomSpaceActive) {
-//                    super.commitText("$SPACE$text")
-//                } else {
-//                    super.commitText(text)
-//                }.also {
-//                    // handled in finalizeComposingText if content.composing.isValid
-//                    updateLastCommitPosition()
-//                }
-//            }
-            return false
+            // MYBOARD-TEMP: Commit candidate completion (replacing active word around cursor or inserting next word).
+            val plan = MyboardTextContext.planCompletion(state.content, text) ?: return false
+            myboardSuggestionBridge?.clearPendingRevert()
+            state.editor.replaceAroundCursor(
+                charsBefore = plan.charsToDeleteBeforeCursor,
+                charsAfter = plan.charsToDeleteAfterCursor,
+                replacement = plan.textToInsert,
+            )
+            resetContent(plan.newSelection, plan.newSurroundingText)
+            expectedContentQueue.push(state.content)
+            myboardSuggestionBridge?.notifyCandidateAccepted(candidate)
+            myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
+            return true
         }
 
         override fun switchTouchLayer(newTouchLayerId: K3LayerId) {
@@ -642,6 +730,9 @@ class ImeController(
             resetContent()
             state = state.copy(editor = ImeEditor.Disconnected)
             expectedContentQueue.clear()
+            // MYBOARD-TEMP: Clear suggestions, auto-commit session, and arm `:ml` idle timer.
+            myboardSuggestionBridge?.resetAutoCommitSession()
+            myboardSuggestionBridge?.onFinishInputView()
         }
 
         override fun evaluateCompositionOf(

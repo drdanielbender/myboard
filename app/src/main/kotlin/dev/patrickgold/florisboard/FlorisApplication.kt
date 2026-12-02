@@ -23,9 +23,12 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Handler
 import android.util.Log
 import androidx.core.os.UserManagerCompat
+import de.teamknowledge.myboard.settings.MyboardAiPreferenceModel
+import de.teamknowledge.myboard.settings.MyboardAiPreferenceStore
 import dev.patrickgold.florisboard.app.FlorisPreferenceModel
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.app.NoBackupPreferenceModel
@@ -92,6 +95,9 @@ class FlorisApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (isIsolatedMlProcess()) {
+            return
+        }
         FlorisApplicationReference = WeakReference(this)
 
         try {
@@ -147,10 +153,26 @@ class FlorisApplication : Application() {
                 datastoreName = NoBackupPreferenceModel.NAME,
             )
             Log.i("PREFS", resultNoBackupPrefs.toString())
+            val resultMyboardAiPrefs = MyboardAiPreferenceStore.initAndroid(
+                context = this@FlorisApplication,
+                datastoreName = MyboardAiPreferenceModel.NAME,
+            )
+            Log.i("PREFS", resultMyboardAiPrefs.toString())
             preferenceStoreLoaded.value = true
+            // Ensure NlpManager attaches its keyboard3 suggestion bridge and preloads DE+EN dictionaries.
+            nlpManager.value
         }
         clipboardManager.value.initializeForContext(this)
         DictionaryManager.init(this)
+    }
+
+    private fun isIsolatedMlProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getProcessName()
+        } else {
+            tryOrNull { java.io.File("/proc/self/cmdline").readText().trim('\u0000') }
+        }
+        return processName?.endsWith(":ml") == true
     }
 
     private fun Configuration.determineSystemThemeMode(): SystemThemeMode {
