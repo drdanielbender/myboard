@@ -29,3 +29,4 @@ Upstream FlorisBoard `main` is actively rewriting the core IME engine (`keyboard
 - Targets `arm64-v8a` in `lib/native/build.gradle.kts` for local builds.
 - Uses FlorisBoard `main`'s toolchain (`buildTools 36.0.0`, `NDK 29`, `CMake 4.1.2+`, `Rust 1.93`).
 - Use `ANDROID_USER_HOME=$HOME/.android` when building debug APKs so Gradle signs with `$HOME/.android/debug.keystore` (matching installed devices).
+- Always build and install the debug APK via wireless ADB (`$HOME/Android/Sdk/platform-tools/adb install -r app/build/outputs/apk/debug/app-debug.apk`) when finishing a task.
