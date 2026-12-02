@@ -19,6 +19,7 @@ package dev.patrickgold.florisboard.ime.keyboard3.interaction
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.util.fastForEachIndexed
+import de.teamknowledge.myboard.ime.LongPressPopupAugmenter
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchPopupKey
 import kotlinx.coroutines.Job
 import org.k3lp.lib.text.K3String
@@ -60,6 +61,8 @@ fun layoutExtendedLongPressKeys(
     extendedKeys: List<TouchPopupKey>,
     anchorBounds: Rect,
 ): List<TouchPopupKey> {
+    // MYBOARD-TEMP: Custom extended popup layout (multi-row period grid & bottom-right 7 on u)
+    LongPressPopupAugmenter.layoutExtendedPopup(extendedKeys, anchorBounds)?.let { return it }
     val n  = extendedKeys.size
     val nLeftMax = (anchorBounds.left / anchorBounds.width).toInt()
     val nRightMax = ((1f - anchorBounds.right) / anchorBounds.width).toInt()

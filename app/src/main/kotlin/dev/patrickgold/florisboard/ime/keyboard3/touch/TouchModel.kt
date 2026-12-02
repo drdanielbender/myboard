@@ -19,6 +19,7 @@ package dev.patrickgold.florisboard.ime.keyboard3.touch
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import de.teamknowledge.myboard.ime.LongPressPopupAugmenter
 import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.ImeLayerIds
 import dev.patrickgold.florisboard.ime.keyboard3.hint.LongPressKeyHintPlacement
@@ -228,7 +229,7 @@ private fun computeTouchKeyboard(
             val keyHeight = 1f / rows.size
             val touchKeys = mutableListOf<TouchKey>()
             var currentY = 0f
-            for (row in rows) {
+            for ((rowIndex, row) in rows.withIndex()) {
                 val desiredWeightSum = 10f
                 val fullWeightSum = row.fold(0f) { acc, key -> acc + key.width.toFloat() }
                 val stretchWeightSum = row.fold(0f) { acc, key -> acc + (if (key.stretch) key.width.toFloat() else 0f) }
@@ -311,6 +312,17 @@ private fun computeTouchKeyboard(
                                 }
                             }
                         } ?: emptyList()
+                    }.let { basePopups ->
+                        // MYBOARD-TEMP: Augment period punctuation & top-row 1-0 long-press popups
+                        LongPressPopupAugmenter.augment(
+                            layerId = layer.id,
+                            rowIndex = rowIndex,
+                            rowSize = row.size,
+                            keyIndex = i,
+                            key = key,
+                            existingPopups = basePopups,
+                            options = options,
+                        )
                     }
                     val multiTapKeys = when {
                         isFnKey -> emptyList() // no support for multi-tap on fn key
