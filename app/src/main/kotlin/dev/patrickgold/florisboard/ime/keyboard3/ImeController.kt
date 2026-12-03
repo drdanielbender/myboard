@@ -752,6 +752,14 @@ class ImeController(
             )
         }
 
+        // MYBOARD-TEMP: Activate Caps Lock from Shift long-press until upstream implements it in keyboard3
+        fun setInputShiftState(newInputShiftState: InputShiftState) {
+            state = state.copy(
+                touchLayerId = newInputShiftState.correspondingLayerId,
+                flags = state.flags.withInputShiftState(newInputShiftState),
+            )
+        }
+
         fun reevaluateInputShiftState() {
             val isPeekOngoing = false // TODO
             if (state.flags.inputShiftState == InputShiftState.CAPS_LOCK || isPeekOngoing) return

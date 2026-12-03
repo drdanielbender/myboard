@@ -20,6 +20,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import de.teamknowledge.myboard.ime.LongPressPopupAugmenter
+import de.teamknowledge.myboard.ime.ShiftLongPressHandler
 import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.ImeLayerIds
 import dev.patrickgold.florisboard.ime.keyboard3.hint.LongPressKeyHintPlacement
@@ -352,24 +353,31 @@ private fun computeTouchKeyboard(
                     }
                     val attrs = if (isFnKey) options.fnKeyArrangement.simpleAction.asK3Key() else key
                     val display = computeKeyDisplay(model, attrs)
+                    val isShiftKey = key.isPureLayerSwitchKey() && when (layer.id) {
+                        ImeLayerIds.Base -> key.layerId == ImeLayerIds.Shift || key.layerId == ImeLayerIds.Caps
+                        ImeLayerIds.Shift -> key.layerId == ImeLayerIds.Base || key.layerId == ImeLayerIds.Caps
+                        ImeLayerIds.Caps -> key.layerId == ImeLayerIds.Base || key.layerId == ImeLayerIds.Shift
+                        else -> false
+                    }
                     val touchKey = TouchKey(
                         bounds = keyBoundsPx,
                         hitbox = hitbox,
                         display = display,
                         attrs = attrs,
                         flick = flicks,
-                        isShiftKey = key.isPureLayerSwitchKey() && when (layer.id) {
-                            ImeLayerIds.Base -> key.layerId == ImeLayerIds.Shift || key.layerId == ImeLayerIds.Caps
-                            ImeLayerIds.Shift -> key.layerId == ImeLayerIds.Base || key.layerId == ImeLayerIds.Caps
-                            ImeLayerIds.Caps -> key.layerId == ImeLayerIds.Base || key.layerId == ImeLayerIds.Shift
-                            else -> false
-                        },
+                        isShiftKey = isShiftKey,
                         isRepeatable = attrs.output?.isRepeatable() ?: false,
                         isSuitableForSpaceBarDisplayOverride = attrs.isSuitableForSpaceBarDisplayOverride(display),
                         isSuitableForSimplePopup = attrs.isSuitableForSimplePopup(),
                         isSuitableForExtendedPopup = popups.isNotEmpty(),
                         extendedPopupKeys = popups,
-                        longPressKeyHint = if (options.longPressKeyHintEnabled) popups.firstOrNull()?.display else null,
+                        // MYBOARD-TEMP: Show Caps Lock icon hint on Shift key for long-press Caps Lock
+                        longPressKeyHint = ShiftLongPressHandler.resolveLongPressKeyHint(
+                            isShiftKey = isShiftKey,
+                            layerId = layer.id,
+                            existingHint = popups.firstOrNull()?.display,
+                            longPressKeyHintEnabled = options.longPressKeyHintEnabled,
+                        ),
                         longPressKeyHintPlacement = options.longPressKeyHintPlacement,
                         shouldOverrideDisplayWithMultiTapKeys =
                             model.displays.byKeyId[key.id] == null && multiTapKeys.isNotEmpty(),

@@ -36,6 +36,7 @@ import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastFold
 import androidx.compose.ui.util.fastForEach
+import de.teamknowledge.myboard.ime.ShiftLongPressHandler
 import de.teamknowledge.myboard.ime.SpacebarSwipeConfig
 import de.teamknowledge.myboard.ime.SpacebarSwipeHandler
 import de.teamknowledge.myboard.ime.SpacebarSwipeMoveResult
@@ -127,6 +128,8 @@ class PointerTracker(
 
     // MYBOARD-TEMP:
     private val spacebarSwipeHandler = SpacebarSwipeHandler(spacebarSwipeConfig)
+    // MYBOARD-TEMP:
+    private val shiftLongPressHandler = ShiftLongPressHandler()
 
     val trackedPeekPointer: StateFlow<TrackedPointer.Peek?>
         field = MutableStateFlow(null)
@@ -172,6 +175,7 @@ class PointerTracker(
                 multiTapSeq.commit()
             }
             val downInputShiftState: InputShiftState
+            val postDownInputShiftState: InputShiftState
             imeController.updateState {
                 downInputShiftState = state.flags.inputShiftState
                 if (downKey.isShiftKey) {
@@ -181,6 +185,7 @@ class PointerTracker(
                 } else {
                     switchTouchLayer(peekLayerId)
                 }
+                postDownInputShiftState = state.flags.inputShiftState
             }
             trackedPeekPointer.value = TrackedPointer.Peek(
                 id = down.id,
@@ -193,8 +198,18 @@ class PointerTracker(
                 peekLine = null,
                 peekMustSwitchBack = false,
             )
+            // MYBOARD-TEMP: Long-press Shift for Caps Lock until upstream implements it in keyboard3
+            if (downKey.isShiftKey) {
+                if (shiftLongPressHandler.onShiftDown(down.id.value, downInputShiftState, postDownInputShiftState)) {
+                    shiftLongPressHandler.attachJob(down.id.value, launchShiftLongPressJob(down.id.value, longPressTimeout))
+                }
+            } else {
+                shiftLongPressHandler.reset()
+            }
             interactionController.performFeedback(InteractionKind.KeyPress)
         } else {
+            // MYBOARD-TEMP: Cancel pending Shift long-press when another key is pressed (Shift+key chord)
+            shiftLongPressHandler.onOtherKeyDown()
             // MYBOARD-TEMP: Track spacebar pointer for horizontal cursor swipe
             spacebarSwipeHandler.onDown(
                 pointerId = down.id.value,
@@ -290,8 +305,14 @@ class PointerTracker(
 
     suspend fun handleMove(move: PointerInputChange, size: IntSize) {
         trackedPeekPointer.value?.takeIf { it.id == move.id }?.let { trackedPointer ->
+            // MYBOARD-TEMP: Suppress peek drag after Shift long-press Caps Lock has triggered
+            if (shiftLongPressHandler.isTriggered(trackedPointer.id.value)) {
+                return@let
+            }
             val distanceSq = (move.position - trackedPointer.down.position).getDistanceSquared()
             if (trackedPointer.peekLine != null || distanceSq >= peekDistanceSqMin) {
+                // MYBOARD-TEMP: Cancel pending Shift long-press once peek drag begins
+                shiftLongPressHandler.onPeekMove(trackedPointer.id.value)
                 val newPeekKey = touchKeyboard.findKey(trackedPointer.peekLayerId, move.position.normalized(size))
                 trackedPeekPointer.value = trackedPointer.copy(
                     peekKey = newPeekKey,
@@ -343,9 +364,11 @@ class PointerTracker(
     context(scope: CoroutineScope)
     suspend fun handleUp(up: PointerInputChange, size: IntSize) {
         trackedPeekPointer.value?.takeIf { it.id == up.id }?.let { trackedPointer ->
+            // MYBOARD-TEMP: Keep Caps Lock active on release if triggered by Shift long-press
+            val triggeredCapsLock = shiftLongPressHandler.onShiftUp(trackedPointer.id.value)
             imeController.updateState {
                 trackedPointer.peekKey?.attrs?.output?.let { emit(it) }
-                if (trackedPointer.peekMustSwitchBack) {
+                if (!triggeredCapsLock && trackedPointer.peekMustSwitchBack) {
                     if (trackedPointer.downKey.isShiftKey) {
                         revertCycleInputShiftState(
                             trackedPointer.downLayerId, trackedPointer.downInputShiftState
@@ -356,7 +379,7 @@ class PointerTracker(
                 }
             }
             trackedPeekPointer.value = null
-            lastUpKeyState = LastUpKey(trackedPointer.downKey, up.uptimeMillis)
+            lastUpKeyState = if (triggeredCapsLock) null else LastUpKey(trackedPointer.downKey, up.uptimeMillis)
         }
         trackedOutputPointer.value?.takeIf { it.id == up.id }?.let { trackedPointer ->
             trackedPointer.longPress.extendedJob?.cancel()
@@ -417,7 +440,14 @@ class PointerTracker(
     }
 
     private suspend fun cancelPeek() {
-        val trackedPointer = trackedPeekPointer.getAndUpdate { null } ?: return
+        val trackedPointer = trackedPeekPointer.getAndUpdate { null }
+        if (trackedPointer == null) {
+            // MYBOARD-TEMP:
+            shiftLongPressHandler.reset()
+            return
+        }
+        // MYBOARD-TEMP: Cancel pending Shift long-press; do not revert if Caps Lock already triggered
+        if (shiftLongPressHandler.onCancel(trackedPointer.id.value)) return
         imeController.updateState {
             if (trackedPointer.downKey.isShiftKey) {
                 revertCycleInputShiftState(
@@ -445,6 +475,23 @@ class PointerTracker(
 
     private fun Offset.normalized(size: IntSize): Offset {
         return Offset(x / size.width, y / size.height)
+    }
+
+    // MYBOARD-TEMP: Long-press Shift for Caps Lock
+    context(scope: CoroutineScope)
+    private fun launchShiftLongPressJob(
+        pointerId: Long,
+        longPressTimeout: Duration,
+    ): Job = scope.launch {
+        delay(longPressTimeout)
+        mutateLocked {
+            if (shiftLongPressHandler.onTimeout(pointerId)) {
+                imeController.updateState {
+                    setInputShiftState(InputShiftState.CAPS_LOCK)
+                }
+                interactionController.performFeedback(InteractionKind.LongPress)
+            }
+        }
     }
 
     context(scope: CoroutineScope)

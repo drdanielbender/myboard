@@ -20,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastRoundToInt
+import de.teamknowledge.myboard.ime.ShiftLongPressHandler
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.core.DisplayLanguageNamesIn
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
@@ -67,6 +69,7 @@ import org.florisboard.lib.compose.toMm
 import org.florisboard.lib.snygg.SnyggQueryAttributes
 import org.florisboard.lib.snygg.SnyggSelector
 import org.florisboard.lib.snygg.ui.SnyggBox
+import org.k3lp.lib.text.K3Descriptor
 import org.k3lp.lib.text.K3String
 import org.k3lp.lib.text.K3StringOrDescriptor
 import org.k3lp.lib.text.asK3String
@@ -302,14 +305,21 @@ private fun ImeKeyboardKeyBox(
                 Display3(display)
             }
         }
-        if (touchKey.longPressKeyHint != null) {
+        // MYBOARD-TEMP: Hide Shift Caps Lock hint while Caps Lock is active & inset icon hints
+        val longPressKeyHint = ShiftLongPressHandler.effectiveLongPressKeyHint(
+            isShiftKey = touchKey.isShiftKey,
+            longPressKeyHint = touchKey.longPressKeyHint,
+            inputShiftState = inputShiftState,
+        )
+        if (longPressKeyHint != null) {
             Display3(
                 elementName = FlorisImeUi.KeyHint.elementName,
                 attributes = attributes,
                 modifier = Modifier
                     .align(touchKey.longPressKeyHintPlacement.alignment)
+                    .then(if (longPressKeyHint is K3Descriptor) Modifier.padding(2.dp) else Modifier)
                     .scaleToFitHorizontally(),
-                display = touchKey.longPressKeyHint,
+                display = longPressKeyHint,
             )
         }
         // TODO flick hints
