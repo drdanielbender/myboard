@@ -1,0 +1,6 @@
+Parakeet TDT 0.6B v3 / Parakeet Ultra SentencePiece Token Table (`parakeet_v3_tokens.txt`)
+
+Upstream model: NVIDIA Parakeet TDT 0.6B v3 / Moondream Parakeet Ultra (CC-BY-4.0)
+Source file: https://huggingface.co/threebobss/parakeet-tdt-0.6b-v3-int4-sherpa/resolve/668eec7e47652c8b90739ca901edb3c1b9ded718/tokens.txt
+SHA-256: d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d
+Size: 93,939 bytes (8,193 tokens)
