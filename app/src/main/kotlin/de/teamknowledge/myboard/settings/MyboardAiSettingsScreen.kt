@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import de.teamknowledge.myboard.llm.MlServiceStatus
+import de.teamknowledge.myboard.ml.MlResidencyPolicy
 import de.teamknowledge.myboard.nlp.MyboardModelRepository
 import dev.patrickgold.florisboard.app.components.FlorisScreenNg
 import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
@@ -76,10 +77,12 @@ fun MyboardAiSettingsScreen() {
     val aiPrefs by MyboardAiPreferenceStore
     val nlpManager by context.nlpManager()
     val llmClient = nlpManager.myboardLlmClient
+    val residencyCoordinator = nlpManager.myboardMlResidencyCoordinator
     val repository = remember(context) { MyboardModelRepository(context) }
 
     val aiEnabled by aiPrefs.enabled.collectAsState()
     val activeModelName by aiPrefs.activeModelFileName.collectAsState()
+    val residencyPolicyPref by aiPrefs.mlResidencyPolicy.collectAsState()
     val threads by aiPrefs.threads.collectAsState()
     val nCtx by aiPrefs.contextTokens.collectAsState()
 
@@ -119,9 +122,10 @@ fun MyboardAiSettingsScreen() {
     }
 
     val activeModel = importedModels.firstOrNull { it.fileName == activeModelName }
+    val currentResidencyPolicy = MlResidencyPolicy.fromPref(residencyPolicyPref)
 
     FlorisScreenNg(
-        title = "On-Device AI & Predictions",
+        title = "Word Predictions",
         previewFieldVisible = true,
     ) { contentPadding ->
         ScrollableScreenColumn(contentPadding) {
@@ -133,7 +137,7 @@ fun MyboardAiSettingsScreen() {
             }
             if (activeModel != null && activeModel.exceedsBaselineRamWarning) {
                 FlorisWarningCard(
-                    text = "Selected model is ${MyboardModelRepository.formatByteSize(activeModel.sizeBytes)}. " +
+                    text = "Selected GGUF model is ${MyboardModelRepository.formatByteSize(activeModel.sizeBytes)}. " +
                         "On 4 GB devices, models around 170–220 MB (e.g. Gemma-3-270M Q4_K_M) are recommended.",
                 )
             }
@@ -164,7 +168,7 @@ fun MyboardAiSettingsScreen() {
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(3, count),
                     icon = Icons.Default.Memory,
-                    title = "ML Process (:ml) Status",
+                    title = "LLM Process (:ml) Status",
                     summary = buildStatusSummary(mlStatus, modelInfo.description, modelInfo.nCtx, modelInfo.nThreads),
                     onClick = {},
                 )
@@ -180,23 +184,25 @@ fun MyboardAiSettingsScreen() {
                     Button(
                         onClick = {
                             scope.launch {
-                                llmClient.ensureModelLoaded(
-                                    modelPath = activeModel.filePath,
-                                    nCtx = nCtx,
-                                    nThreads = threads,
-                                    useMmap = true,
-                                )
+                                if (residencyCoordinator.prepareForLlmLoad()) {
+                                    llmClient.ensureModelLoaded(
+                                        modelPath = activeModel.filePath,
+                                        nCtx = nCtx,
+                                        nThreads = threads,
+                                        useMmap = true,
+                                    )
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Load Model")
+                        Text("Load LLM")
                     }
                     OutlinedButton(
                         onClick = { llmClient.unloadModel() },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Unload Model")
+                        Text("Unload LLM")
                     }
                 }
             }
@@ -206,7 +212,7 @@ fun MyboardAiSettingsScreen() {
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(0, totalRows),
                     icon = Icons.Default.Download,
-                    title = "Download Gemma-3-270M Q4_K_M (external browser)",
+                    title = "Download Gemma-3-270M Q4_K_M (Hugging Face)",
                     summary = "Opens browser to download gemma-3-270m-it-Q4_K_M.gguf (~253 MB). Then tap Import below.",
                     onClick = {
                         runCatching { uriHandler.openUri(GEMMA3_270M_Q4_K_M_URL) }
@@ -215,7 +221,7 @@ fun MyboardAiSettingsScreen() {
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(1, totalRows),
                     icon = Icons.Default.Download,
-                    title = "Download Gemma-3-270M Base QAT Q4_0 (external browser)",
+                    title = "Download Gemma-3-270M Base QAT Q4_0 (Hugging Face)",
                     summary = "Official ggml-org base model (~241 MB, QAT Q4_0 — optimal for next-word prediction). Then import below.",
                     onClick = {
                         runCatching { uriHandler.openUri(GEMMA3_270M_BASE_QAT_Q4_0_URL) }
@@ -256,7 +262,7 @@ fun MyboardAiSettingsScreen() {
                         onClick = {
                             scope.launch {
                                 aiPrefs.activeModelFileName.set(model.fileName)
-                                if (aiEnabled) {
+                                if (aiEnabled && residencyCoordinator.prepareForLlmLoad()) {
                                     llmClient.triggerLazyWarmup(
                                         modelPath = model.filePath,
                                         nCtx = nCtx,
@@ -289,12 +295,12 @@ fun MyboardAiSettingsScreen() {
             }
 
             SegmentedListColumn(title = "Performance & E Ink Tuning") {
-                val count = 4
+                val count = 5
                 DialogSliderPreference(
                     aiPrefs.threads,
                     shapes = ListItemDefaults.segmentedShapes(0, count),
                     icon = Icons.Default.Speed,
-                    title = "CPU inference threads",
+                    title = "LLM CPU inference threads",
                     valueLabel = { "$it threads" },
                     min = 1,
                     max = 6,
@@ -303,7 +309,7 @@ fun MyboardAiSettingsScreen() {
                 DialogSliderPreference(
                     aiPrefs.idleUnloadSeconds,
                     shapes = ListItemDefaults.segmentedShapes(1, count),
-                    title = "Idle unload timeout",
+                    title = "LLM idle unload timeout",
                     valueLabel = { "${it}s" },
                     min = 15,
                     max = 300,
@@ -326,6 +332,23 @@ fun MyboardAiSettingsScreen() {
                     min = 128,
                     max = 512,
                     stepIncrement = 64,
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    title = "Shared :ml RAM residency",
+                    summary = "${currentResidencyPolicy.label} · " +
+                        if (residencyCoordinator.isMutualExclusionActive()) {
+                            "Mutually exclusive with Voice ASR"
+                        } else {
+                            "Co-resident with Voice ASR"
+                        },
+                    onClick = {
+                        scope.launch {
+                            val entries = MlResidencyPolicy.entries
+                            val next = entries[(entries.indexOf(currentResidencyPolicy) + 1) % entries.size]
+                            aiPrefs.mlResidencyPolicy.set(next.prefValue)
+                        }
+                    },
                 )
             }
 

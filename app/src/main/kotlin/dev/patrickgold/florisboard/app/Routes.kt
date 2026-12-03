@@ -38,6 +38,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.navDeepLink
 import androidx.navigation.toRoute
 import de.teamknowledge.myboard.settings.MyboardAiSettingsScreen
+import de.teamknowledge.myboard.settings.MyboardVoiceSettingsScreen
 import dev.patrickgold.florisboard.app.devtools.AndroidLocalesScreen
 import dev.patrickgold.florisboard.app.devtools.AndroidSettingsScreen
 import dev.patrickgold.florisboard.app.devtools.DevtoolsScreen
@@ -160,6 +161,10 @@ object Routes {
         @Serializable
         @Deeplink("settings/myboard-ai")
         object MyboardAi
+
+        @Serializable
+        @Deeplink("settings/myboard-voice")
+        object MyboardVoice
 
         @Serializable
         @Deeplink("settings/dictionary")
@@ -314,6 +319,7 @@ object Routes {
 
             composableWithDeepLink(Settings.Typing::class) { TypingScreen() }
             composableWithDeepLink(Settings.MyboardAi::class) { MyboardAiSettingsScreen() }
+            composableWithDeepLink(Settings.MyboardVoice::class) { MyboardVoiceSettingsScreen() }
 
             composableWithDeepLink(Settings.Dictionary::class) { DictionaryScreen() }
             composableWithDeepLink(Settings.UserDictionary::class) { navBackStack ->

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Assignment
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.KeyboardVoice
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.SentimentSatisfiedAlt
 import androidx.compose.material.icons.filled.SmartButton
@@ -100,7 +101,7 @@ fun HomeScreen() {
             }
 
             SegmentedListColumn {
-                val count = 5
+                val count = 6
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(0, count),
                     icon = Icons.Default.Spellcheck,
@@ -110,23 +111,29 @@ fun HomeScreen() {
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(1, count),
                     icon = Icons.Default.AutoAwesome,
-                    title = "On-Device AI & Predictions",
+                    title = "Word Predictions",
                     onClick = { navController.navigate(Routes.Settings.MyboardAi) },
                 )
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(2, count),
+                    icon = Icons.Default.KeyboardVoice,
+                    title = "Voice Transcription",
+                    onClick = { navController.navigate(Routes.Settings.MyboardVoice) },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
                     icon = Icons.Default.Gesture,
                     title = stringRes(R.string.settings__gestures__title),
                     onClick = { navController.navigate(Routes.Settings.Gestures) },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
                     icon = Icons.AutoMirrored.Outlined.Assignment,
                     title = stringRes(R.string.settings__clipboard__title),
                     onClick = { navController.navigate(Routes.Settings.Clipboard) },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    shapes = ListItemDefaults.segmentedShapes(5, count),
                     icon = Icons.Default.SentimentSatisfiedAlt,
                     title = stringRes(R.string.settings__media__title),
                     onClick = { navController.navigate(Routes.Settings.Media) },

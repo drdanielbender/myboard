@@ -1,0 +1,652 @@
+/*
+ * Copyright (C) 2026 Myboard Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package de.teamknowledge.myboard.settings
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FileCopy
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.KeyboardVoice
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import de.teamknowledge.myboard.asr.AsrServiceStatus
+import de.teamknowledge.myboard.asr.MyboardAsrEngine
+import de.teamknowledge.myboard.diagnostics.DiagnosticLevel
+import de.teamknowledge.myboard.ml.MlResidencyPolicy
+import de.teamknowledge.myboard.nlp.MyboardModelRepository
+import de.teamknowledge.myboard.voice.MyboardAsrModelRepository
+import de.teamknowledge.myboard.voice.MyboardMicPermissionActivity
+import dev.patrickgold.florisboard.app.components.FlorisScreenNg
+import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
+import dev.patrickgold.florisboard.app.components.SegmentedListColumn
+import dev.patrickgold.florisboard.nlpManager
+import dev.patrickgold.jetpref.datastore.model.collectAsState
+import dev.patrickgold.jetpref.datastore.ui.DialogSliderPreference
+import dev.patrickgold.jetpref.datastore.ui.ExperimentalJetPrefDatastoreUi
+import dev.patrickgold.jetpref.datastore.ui.Preference
+import dev.patrickgold.jetpref.datastore.ui.SwitchPreference
+import kotlinx.coroutines.launch
+import org.florisboard.lib.compose.FlorisErrorCard
+import org.florisboard.lib.compose.FlorisWarningCard
+
+@OptIn(ExperimentalJetPrefDatastoreUi::class)
+@Composable
+fun MyboardVoiceSettingsScreen() {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
+    val aiPrefs by MyboardAiPreferenceStore
+    val nlpManager by context.nlpManager()
+    val asrClient = nlpManager.myboardAsrClient
+    val diagnosticLog = nlpManager.myboardDiagnosticLog
+    val residencyCoordinator = nlpManager.myboardMlResidencyCoordinator
+    val asrRepository = remember(context) { MyboardAsrModelRepository(context) }
+
+    val voiceEnabled by aiPrefs.voiceEnabled.collectAsState()
+    val activeAsrId by aiPrefs.activeAsrModelId.collectAsState()
+    val residencyPolicyPref by aiPrefs.mlResidencyPolicy.collectAsState()
+    val voiceThreads by aiPrefs.voiceThreads.collectAsState()
+    val voiceVadMinSilenceMs by aiPrefs.voiceVadMinSilenceMs.collectAsState()
+    val voiceLanguageHint by aiPrefs.voiceLanguageHint.collectAsState()
+
+    val asrStatus by asrClient.statusFlow.collectAsState()
+    val asrModelInfo by asrClient.modelInfoFlow.collectAsState()
+    val diagnosticEntries by diagnosticLog.entries.collectAsState()
+    var showDiagnosticLog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(asrClient) {
+        asrClient.refreshStatus()
+    }
+
+    var importedAsrModels by remember { mutableStateOf(asrRepository.listModels()) }
+    var asrImportStatusMessage by remember { mutableStateOf<String?>(null) }
+    var asrImportErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isImportingAsr by remember { mutableStateOf(false) }
+    var clickedInt4Downloads by remember { mutableStateOf(setOf<String>()) }
+    var hasMicPermission by remember { mutableStateOf(MyboardMicPermissionActivity.hasMicPermission(context)) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasMicPermission = granted
+    }
+
+    val openAsrArchiveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isImportingAsr = true
+            asrImportErrorMessage = null
+            asrImportStatusMessage = "Extracting & validating ASR archive..."
+            when (val result = asrRepository.importArchiveFromUri(context, uri)) {
+                is MyboardAsrModelRepository.ImportResult.Success -> {
+                    importedAsrModels = asrRepository.listModels()
+                    aiPrefs.activeAsrModelId.set(result.model.id)
+                    asrImportStatusMessage = "Imported ${result.model.id} (${result.model.spec.summaryLabel}, " +
+                        "${MyboardModelRepository.formatByteSize(result.model.spec.totalSizeBytes)})."
+                }
+                is MyboardAsrModelRepository.ImportResult.Error -> {
+                    asrImportStatusMessage = null
+                    asrImportErrorMessage = result.message
+                }
+            }
+            isImportingAsr = false
+        }
+    }
+
+    val openAsrFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isImportingAsr = true
+            asrImportErrorMessage = null
+            asrImportStatusMessage = "Copying & validating ASR model folder..."
+            when (val result = asrRepository.importDirectoryFromTreeUri(context, treeUri)) {
+                is MyboardAsrModelRepository.ImportResult.Success -> {
+                    importedAsrModels = asrRepository.listModels()
+                    aiPrefs.activeAsrModelId.set(result.model.id)
+                    asrImportStatusMessage = "Imported ${result.model.id} (${result.model.spec.summaryLabel}, " +
+                        "${MyboardModelRepository.formatByteSize(result.model.spec.totalSizeBytes)})."
+                }
+                is MyboardAsrModelRepository.ImportResult.Error -> {
+                    asrImportStatusMessage = null
+                    asrImportErrorMessage = result.message
+                }
+            }
+            isImportingAsr = false
+        }
+    }
+
+    val openAsrMultiFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            isImportingAsr = true
+            asrImportErrorMessage = null
+            asrImportStatusMessage = "Importing ${uris.size} selected ASR files..."
+            when (val result = asrRepository.importFilesFromUris(context, uris)) {
+                is MyboardAsrModelRepository.ImportResult.Success -> {
+                    importedAsrModels = asrRepository.listModels()
+                    aiPrefs.activeAsrModelId.set(result.model.id)
+                    asrImportStatusMessage = "Imported ${result.model.id} (${result.model.spec.summaryLabel}, " +
+                        "${MyboardModelRepository.formatByteSize(result.model.spec.totalSizeBytes)})."
+                }
+                is MyboardAsrModelRepository.ImportResult.Error -> {
+                    asrImportStatusMessage = null
+                    asrImportErrorMessage = result.message
+                }
+            }
+            isImportingAsr = false
+        }
+    }
+
+    val activeAsrModel = importedAsrModels.firstOrNull { it.id == activeAsrId }
+        ?: importedAsrModels.firstOrNull()
+    val currentResidencyPolicy = MlResidencyPolicy.fromPref(residencyPolicyPref)
+
+    FlorisScreenNg(
+        title = "Voice Transcription",
+        previewFieldVisible = true,
+    ) { contentPadding ->
+        ScrollableScreenColumn(contentPadding) {
+            if (asrImportErrorMessage != null) {
+                FlorisErrorCard(
+                    text = asrImportErrorMessage!!,
+                    onClick = { asrImportErrorMessage = null },
+                )
+            }
+            if (activeAsrModel != null && activeAsrModel.exceedsBaselineRamWarning) {
+                FlorisWarningCard(
+                    text = "Selected ASR bundle is ${MyboardModelRepository.formatByteSize(activeAsrModel.spec.totalSizeBytes)}. " +
+                        "On 4 GB devices, a 4-bit Parakeet model with RAM-adaptive mutual exclusion is recommended.",
+                )
+            }
+
+            SegmentedListColumn(title = "On-Device ASR Engine") {
+                val count = 4
+                SwitchPreference(
+                    aiPrefs.voiceEnabled,
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    icon = Icons.Default.KeyboardVoice,
+                    title = "Enable on-device voice (sherpa-onnx)",
+                    summary = "Tap Smartbar mic for local DE+EN dictation; disable to fall back to Android's external voice IME",
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    icon = if (hasMicPermission) Icons.Default.CheckCircle else Icons.Default.KeyboardVoice,
+                    title = "Microphone permission",
+                    summary = if (hasMicPermission) {
+                        "Granted (strictly local capture; zero network access)"
+                    } else {
+                        "Not granted — tap to allow local microphone capture"
+                    },
+                    onClick = {
+                        if (!hasMicPermission) {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    icon = Icons.Default.Memory,
+                    title = "ASR Process (:ml) Status",
+                    summary = buildAsrStatusSummary(
+                        status = asrStatus,
+                        desc = asrModelInfo.description,
+                        nThreads = asrModelInfo.numThreads,
+                        lastError = asrClient.lastError,
+                    ),
+                    onClick = {},
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    title = "Shared :ml RAM residency",
+                    summary = "${currentResidencyPolicy.label} · " +
+                        if (residencyCoordinator.isMutualExclusionActive()) {
+                            "Mutually exclusive active (unloads LLM before ASR)"
+                        } else {
+                            "Co-resident active (LLM & ASR may stay loaded)"
+                        },
+                    onClick = {
+                        scope.launch {
+                            val entries = MlResidencyPolicy.entries
+                            val next = entries[(entries.indexOf(currentResidencyPolicy) + 1) % entries.size]
+                            aiPrefs.mlResidencyPolicy.set(next.prefValue)
+                        }
+                    },
+                )
+            }
+
+            if (voiceEnabled && activeAsrModel != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                residencyCoordinator.prepareForAsrLoad()
+                                asrClient.ensureModelLoaded(
+                                    bundleDir = activeAsrModel.spec.bundleDir,
+                                    numThreads = voiceThreads,
+                                    vadThreshold = MyboardAsrEngine.DEFAULT_VAD_THRESHOLD,
+                                    vadMinSilenceSec = (voiceVadMinSilenceMs / 1000.0f).coerceIn(0.2f, 2.5f),
+                                    vadMaxSpeechSec = MyboardAsrEngine.DEFAULT_VAD_MAX_SPEECH_SEC,
+                                    languageHint = voiceLanguageHint,
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Load ASR")
+                    }
+                    OutlinedButton(
+                        onClick = { asrClient.unloadModel() },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Unload ASR")
+                    }
+                }
+            }
+
+            SegmentedListColumn(title = "Parakeet Ultra INT4 — 3-Click Download (~391 MB)") {
+                val int4Rows = 4
+                PARAKEET_ULTRA_INT4_FILES.forEachIndexed { idx, file ->
+                    val clicked = file.name in clickedInt4Downloads
+                    Preference(
+                        shapes = ListItemDefaults.segmentedShapes(idx, int4Rows),
+                        icon = if (clicked) Icons.Default.CheckCircle else Icons.Default.Download,
+                        title = "${idx + 1}. Download ${file.name} (${file.sizeLabel})",
+                        summary = file.summary,
+                        onClick = {
+                            clickedInt4Downloads = clickedInt4Downloads + file.name
+                            runCatching { uriHandler.openUri(file.url) }
+                        },
+                    )
+                }
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(3, int4Rows),
+                    icon = Icons.Default.FileCopy,
+                    title = if (isImportingAsr) "Importing ASR files..." else "Import 3 downloaded files (multi-select)",
+                    summary = "Select the 3 downloaded .onnx files in Downloads/ — Myboard supplies tokens.txt automatically.",
+                    onClick = {
+                        if (!isImportingAsr) {
+                            openAsrMultiFilesLauncher.launch(arrayOf("*/*"))
+                        }
+                    },
+                )
+            }
+
+            SegmentedListColumn(title = "Single-Archive Downloads & Installed Models") {
+                val totalRows = 5 + importedAsrModels.size
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(0, totalRows),
+                    icon = Icons.Default.Download,
+                    title = "Download Parakeet Redux INT8 .tar.bz2 (Official)",
+                    summary = "Lightweight single archive (~313 MB, DE+EN + 23 EU languages, auto punctuation). Recommended for 4 GB devices — tap Import archive below.",
+                    onClick = {
+                        runCatching { uriHandler.openUri(PARAKEET_REDUX_INT8_ARCHIVE_URL) }
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(1, totalRows),
+                    icon = Icons.Default.Download,
+                    title = "Download Parakeet Ultra INT8 .tar.bz2 (Hugging Face)",
+                    summary = "Direct single-archive download (~464 MB, highest DE+EN accuracy, auto punctuation). Then tap Import archive below.",
+                    onClick = {
+                        runCatching { uriHandler.openUri(PARAKEET_ULTRA_INT8_ARCHIVE_HF_URL) }
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(2, totalRows),
+                    icon = Icons.Default.Download,
+                    title = "Download Parakeet Ultra INT8 .tar.bz2 (Official GitHub)",
+                    summary = "Official k2-fsa/sherpa-onnx single archive (~465 MB, DE+EN + 23 EU languages). Then tap Import archive below.",
+                    onClick = {
+                        runCatching { uriHandler.openUri(PARAKEET_ULTRA_INT8_ARCHIVE_GH_URL) }
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(3, totalRows),
+                    icon = Icons.Default.Archive,
+                    title = if (isImportingAsr) "Importing ASR bundle..." else "Import ASR archive (.tar.bz2 / .zip)",
+                    summary = asrImportStatusMessage
+                        ?: "Pick a downloaded sherpa-onnx archive (e.g. parakeet-ultra .tar.bz2). Extracted & validated offline.",
+                    onClick = {
+                        if (!isImportingAsr) {
+                            openAsrArchiveLauncher.launch(arrayOf("*/*"))
+                        }
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(4, totalRows),
+                    icon = Icons.Default.FolderOpen,
+                    title = "Import extracted ASR folder",
+                    summary = "Pick a folder containing encoder*.onnx, decoder*.onnx, joiner*.onnx & tokens.txt (plus optional .onnx.data).",
+                    onClick = {
+                        if (!isImportingAsr) {
+                            openAsrFolderLauncher.launch(null)
+                        }
+                    },
+                )
+                importedAsrModels.forEachIndexed { idx, model ->
+                    val isSelected = model.id == activeAsrModel?.id
+                    Preference(
+                        shapes = ListItemDefaults.segmentedShapes(5 + idx, totalRows),
+                        icon = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        title = model.id,
+                        summary = "${model.spec.summaryLabel} · ${MyboardModelRepository.formatByteSize(model.spec.totalSizeBytes)}" +
+                            if (isSelected) " · Active" else "",
+                        onClick = {
+                            scope.launch {
+                                aiPrefs.activeAsrModelId.set(model.id)
+                            }
+                        },
+                        trailing = {
+                            IconButton(
+                                onClick = {
+                                    scope.launch {
+                                        if (isSelected) {
+                                            aiPrefs.activeAsrModelId.set("")
+                                            asrClient.unloadModel()
+                                        }
+                                        asrRepository.deleteModel(model.id)
+                                        importedAsrModels = asrRepository.listModels()
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "Delete ASR model",
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+
+            SegmentedListColumn(title = "Voice Tuning") {
+                val count = 5
+                DialogSliderPreference(
+                    aiPrefs.voiceThreads,
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    icon = Icons.Default.Speed,
+                    title = "ASR CPU threads",
+                    valueLabel = { "$it threads" },
+                    min = 1,
+                    max = 6,
+                    stepIncrement = 1,
+                )
+                DialogSliderPreference(
+                    aiPrefs.voiceVadMinSilenceMs,
+                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    title = "VAD utterance pause",
+                    valueLabel = { "$it ms" },
+                    min = 400,
+                    max = 1500,
+                    stepIncrement = 100,
+                )
+                DialogSliderPreference(
+                    aiPrefs.voiceAutoStopSilenceSeconds,
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    title = "Auto-stop after silence",
+                    valueLabel = { if (it == 0) "Off" else "${it}s" },
+                    min = 0,
+                    max = 20,
+                    stepIncrement = 2,
+                )
+                DialogSliderPreference(
+                    aiPrefs.voiceIdleUnloadSeconds,
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    title = "ASR idle unload timeout",
+                    valueLabel = { "${it}s" },
+                    min = 10,
+                    max = 180,
+                    stepIncrement = 10,
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    title = "Language hint (Whisper / SenseVoice)",
+                    summary = when (voiceLanguageHint) {
+                        "de" -> "German (de) · Parakeet auto-detects DE+EN regardless"
+                        "en" -> "English (en) · Parakeet auto-detects DE+EN regardless"
+                        else -> "Auto (DE + EN bilingual)"
+                    },
+                    onClick = {
+                        scope.launch {
+                            val next = when (voiceLanguageHint) {
+                                "auto" -> "de"
+                                "de" -> "en"
+                                else -> "auto"
+                            }
+                            aiPrefs.voiceLanguageHint.set(next)
+                        }
+                    },
+                )
+            }
+
+            val latestError = diagnosticEntries.lastOrNull { it.level == DiagnosticLevel.ERROR }
+            SegmentedListColumn(title = "Diagnostics") {
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(0, 1),
+                    icon = Icons.Default.BugReport,
+                    title = "Voice & ML diagnostic log (${diagnosticEntries.size})",
+                    summary = when {
+                        latestError != null ->
+                            "Latest error: ${latestError.message} · Tap to ${if (showDiagnosticLog) "hide" else "inspect"}"
+                        diagnosticEntries.isEmpty() ->
+                            "No events yet. Metadata only (timings, audio RMS, VAD, IPC — never text or audio)."
+                        else ->
+                            "Metadata only (no transcripts or audio). Tap to ${if (showDiagnosticLog) "hide" else "inspect"}."
+                    },
+                    onClick = { showDiagnosticLog = !showDiagnosticLog },
+                )
+            }
+
+            if (showDiagnosticLog) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(
+                                    ClipData.newPlainText("Myboard Diagnostics", diagnosticLog.exportAsText()),
+                                )
+                                Toast.makeText(context, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = diagnosticEntries.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Copy log")
+                        }
+                        OutlinedButton(
+                            onClick = { diagnosticLog.clear() },
+                            enabled = diagnosticEntries.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 96.dp, max = 260.dp),
+                    ) {
+                        val vScroll = rememberScrollState()
+                        val hScroll = rememberScrollState()
+                        val displayText = if (diagnosticEntries.isEmpty()) {
+                            "(No diagnostic events recorded yet)"
+                        } else {
+                            diagnosticEntries.asReversed().joinToString("\n") { it.formatLine() }
+                        }
+                        Text(
+                            text = displayText,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            softWrap = false,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .verticalScroll(vScroll)
+                                .horizontalScroll(hScroll)
+                                .padding(12.dp),
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalAlignment = Alignment.Start,
+            ) {
+                Text(
+                    text = "Privacy guarantee: Strictly offline (no INTERNET permission). " +
+                        "Microphone capture starts immediately while sherpa-onnx loads in :ml. " +
+                        "Password fields hard-block dictation, incognito mode zeroes audio buffers immediately, " +
+                        "and diagnostics record technical metadata only (never transcripts or audio).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+private data class DirectModelFile(
+    val name: String,
+    val sizeLabel: String,
+    val summary: String,
+    val url: String,
+)
+
+private const val PARAKEET_ULTRA_INT4_REPO = "threebobss/parakeet-tdt-0.6b-v3-int4-sherpa"
+private const val PARAKEET_ULTRA_INT4_REV = "668eec7e47652c8b90739ca901edb3c1b9ded718"
+private const val PARAKEET_ULTRA_INT4_RESOLVE =
+    "https://huggingface.co/$PARAKEET_ULTRA_INT4_REPO/resolve/$PARAKEET_ULTRA_INT4_REV"
+
+private val PARAKEET_ULTRA_INT4_FILES = listOf(
+    DirectModelFile(
+        name = "encoder.int4.onnx",
+        sizeLabel = "~373 MB",
+        summary = "1-tap binary download to Downloads/ (4-bit FastConformer encoder)",
+        url = "$PARAKEET_ULTRA_INT4_RESOLVE/encoder.int4.onnx?download=true",
+    ),
+    DirectModelFile(
+        name = "decoder.int8.onnx",
+        sizeLabel = "~11 MB",
+        summary = "1-tap binary download to Downloads/",
+        url = "$PARAKEET_ULTRA_INT4_RESOLVE/decoder.int8.onnx?download=true",
+    ),
+    DirectModelFile(
+        name = "joiner.int8.onnx",
+        sizeLabel = "~6 MB",
+        summary = "1-tap binary download to Downloads/ (tokens.txt is bundled in Myboard)",
+        url = "$PARAKEET_ULTRA_INT4_RESOLVE/joiner.int8.onnx?download=true",
+    ),
+)
+
+private const val PARAKEET_REDUX_INT8_ARCHIVE_URL =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-redux-int8.tar.bz2"
+
+private const val PARAKEET_ULTRA_INT8_ARCHIVE_HF_URL =
+    "https://huggingface.co/dmk500/parakeet-ultra-sherpa-onnx-int8/resolve/main/sherpa-onnx-parakeet-ultra-int8.tar.bz2?download=true"
+
+private const val PARAKEET_ULTRA_INT8_ARCHIVE_GH_URL =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8.tar.bz2"
+
+private fun buildAsrStatusSummary(
+    status: AsrServiceStatus,
+    desc: String,
+    nThreads: Int,
+    lastError: String?,
+): String = when (status) {
+    AsrServiceStatus.DISCONNECTED -> "Idle (service not started)"
+    AsrServiceStatus.CONNECTING -> "Connecting to :ml ASR service..."
+    AsrServiceStatus.IDLE_UNLOADED -> "Connected · ASR unloaded (saves RAM)"
+    AsrServiceStatus.LOADING -> "Loading sherpa-onnx model in :ml..."
+    AsrServiceStatus.READY -> {
+        val label = desc.ifBlank { "ASR loaded" }
+        "Ready · $label (threads=$nThreads)"
+    }
+    AsrServiceStatus.ERROR -> {
+        val detail = lastError?.takeIf { it.isNotBlank() }
+        if (detail != null) "Error · $detail" else "Error loading ASR model"
+    }
+}
