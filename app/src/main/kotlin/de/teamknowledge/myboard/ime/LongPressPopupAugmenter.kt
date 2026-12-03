@@ -31,7 +31,8 @@ import kotlin.math.abs
  * Isolated myboard helper that augments keyboard3 long-press popups until upstream
  * provides configurable punctuation popups and top-row number hints in keyboard3:
  *
- * 1. Period key (`.`): adds punctuation popups with `?` as default.
+ * 1. Period key (`.`): adds punctuation popups with `?` as default anchored at the bottom-right
+ *    and `!` immediately to its left.
  * 2. Top alphabetic row (10-key QWERTZ/QWERTY row when the dedicated number row is off):
  *    prepends `1`..`0` as default selection (index 0) ahead of existing umlauts/accents.
  * 3. Large extended popups (>10 keys): lays out a multi-row grid that stays within `[0, 1]`
@@ -137,7 +138,11 @@ object LongPressPopupAugmenter {
         val maxCols = (1 + nLeftMax + nRightMax).coerceAtLeast(1)
         val colsPerRow = minOf(maxCols, MAX_COLS_PER_ROW)
 
-        val preferredRight = minOf(nRightMax, (colsPerRow - 1) / 2)
+        // For right-side anchors with enough room on the left (e.g. `.`), anchor index 0 at the
+        // bottom-right corner so the default symbol sits directly above the key as the rightmost
+        // bottom cell and the next symbol (`!`) sits immediately to its left.
+        val preferBottomRight = nRightMax <= 1 && nLeftMax >= colsPerRow - 1
+        val preferredRight = if (preferBottomRight) 0 else minOf(nRightMax, (colsPerRow - 1) / 2)
         val leftCols = minOf(nLeftMax, colsPerRow - 1 - preferredRight)
         val rightCols = minOf(nRightMax, colsPerRow - 1 - leftCols)
         val colOffsets = (-leftCols..rightCols).toList()

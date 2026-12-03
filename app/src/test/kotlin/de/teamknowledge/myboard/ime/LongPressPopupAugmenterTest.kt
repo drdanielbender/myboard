@@ -67,7 +67,7 @@ class LongPressPopupAugmenterTest : FunSpec({
     val defaultOptions = TouchModelOptions.Default.copy(showNumberRow = false)
     val withNumberRowOptions = TouchModelOptions.Default.copy(showNumberRow = true)
 
-    test("period key on base and shift gets ? default and all requested punctuation symbols") {
+    test("period key on base and shift gets ? default, ! next, and all requested punctuation symbols") {
         val expected = listOf(
             "?", "!", ",", ":", ";", "-", "/", "\"", "'", "(", ")", "<", ">", "@", "#", "%", "&", "€", "$",
         )
@@ -204,16 +204,19 @@ class LongPressPopupAugmenterTest : FunSpec({
         val laidOut = layoutExtendedLongPressKeys(periodPopups, anchor)
         laidOut.size shouldBe 19
 
-        // Default '?' is at anchor
+        // Default '?' is anchored at the bottom-right corner and '!' sits immediately to its left
         laidOut[0].data.output shouldBe "?".asK3String()
         laidOut[0].bounds shouldBe anchor
+        laidOut[1].data.output shouldBe "!".asK3String()
+        laidOut[1].bounds.top shouldBe anchor.top
+        laidOut[1].bounds.right shouldBe anchor.left
 
-        // Every cell stays inside [0, 1] x [0, 1]
+        // Every cell stays inside [0, 1] x [0, 1] and never extends right of or below '?'
         for (popup in laidOut) {
             popup.bounds.left shouldBeGreaterThanOrEqual 0f
-            popup.bounds.right shouldBeLessThanOrEqual 1f
+            popup.bounds.right shouldBeLessThanOrEqual anchor.right
             popup.bounds.top shouldBeGreaterThanOrEqual 0f
-            popup.bounds.bottom shouldBeLessThanOrEqual 1f
+            popup.bounds.bottom shouldBeLessThanOrEqual anchor.bottom
         }
 
         // No overlapping cells (using slight inset to ignore shared borders)
