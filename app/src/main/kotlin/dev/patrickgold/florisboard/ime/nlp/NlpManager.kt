@@ -255,7 +255,7 @@ class NlpManager(context: Context) {
             numThreads = runCatching { myboardAiPrefs.voiceThreads.get() }.getOrDefault(2),
             idleUnloadSeconds = runCatching { myboardAiPrefs.voiceIdleUnloadSeconds.get() }.getOrDefault(30),
             autoStopSilenceSeconds = runCatching { myboardAiPrefs.voiceAutoStopSilenceSeconds.get() }.getOrDefault(8),
-            vadMinSilenceMs = runCatching { myboardAiPrefs.voiceVadMinSilenceMs.get() }.getOrDefault(600),
+            vadMinSilenceMs = runCatching { myboardAiPrefs.voiceVadMinSilenceMs.get() }.getOrDefault(350),
             languageHint = runCatching { myboardAiPrefs.voiceLanguageHint.get() }.getOrDefault("auto"),
         )
     }

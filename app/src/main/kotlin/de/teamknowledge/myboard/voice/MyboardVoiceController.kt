@@ -23,6 +23,8 @@ import de.teamknowledge.myboard.asr.MyboardAsrEventListener
 import de.teamknowledge.myboard.diagnostics.DiagnosticLevel
 import de.teamknowledge.myboard.diagnostics.MyboardDiagnosticSink
 import de.teamknowledge.myboard.ml.MyboardMlResidencyCoordinator
+import de.teamknowledge.myboard.voice.visualizer.VoiceVisualizerFeed
+import de.teamknowledge.myboard.voice.visualizer.VoiceVisualizerMode
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,7 +48,7 @@ data class MyboardVoiceRuntimeConfig(
     val numThreads: Int = MyboardAsrEngine.DEFAULT_THREADS,
     val idleUnloadSeconds: Int = 30,
     val autoStopSilenceSeconds: Int = 8,
-    val vadMinSilenceMs: Int = 600,
+    val vadMinSilenceMs: Int = 350,
     val languageHint: String = "auto",
 )
 
@@ -94,8 +96,6 @@ sealed interface VoiceUiState {
     data class Active(
         val isLoadingModel: Boolean,
         val isTranscribing: Boolean,
-        val speechDetected: Boolean,
-        val spectrumBars: List<Float>,
         val canUndo: Boolean,
     ) : VoiceUiState
 }
@@ -164,14 +164,14 @@ class MyboardVoiceController(
     @Volatile
     private var activeModelId: String = ""
 
-    @Volatile
-    private var lastUndoRecord: UndoRecord? = null
+    private val undoLock = Any()
+    private val undoStack = ArrayDeque<UndoRecord>()
 
     @Volatile
     private var lastSpeechActivityMs: Long = 0L
 
     @Volatile
-    private var lastLevelEmitMs: Long = 0L
+    private var vadSpeechDetected: Boolean = false
 
     @Volatile
     private var sessionStartedAtMs: Long = 0L
@@ -206,8 +206,11 @@ class MyboardVoiceController(
     @Volatile
     private var loggedIpcSendFailure: Boolean = false
 
-    private val smoothedSpectrum = FloatArray(MyboardAudioRecorder.SPECTRUM_BAR_COUNT)
-    private val pendingSpectrumPeak = FloatArray(MyboardAudioRecorder.SPECTRUM_BAR_COUNT)
+    /**
+     * Event-driven, allocation-free audio-level and VAD signal feed consumed directly by the
+     * E-Ink dot-matrix visualizer without triggering Smartbar recompositions.
+     */
+    val visualizerFeed: VoiceVisualizerFeed = VoiceVisualizerFeed()
 
     @Volatile
     private var pendingStartAfterPermission: Boolean = false
@@ -253,12 +256,9 @@ class MyboardVoiceController(
 
         override fun onSpeechStateChanged(speechDetected: Boolean) {
             if (activeSessionId == 0L) return
+            vadSpeechDetected = speechDetected
             if (speechDetected) {
                 lastSpeechActivityMs = clockMs()
-            }
-            val current = _uiState.value as? VoiceUiState.Active ?: return
-            if (current.speechDetected != speechDetected) {
-                _uiState.value = current.copy(speechDetected = speechDetected)
             }
         }
 
@@ -271,7 +271,12 @@ class MyboardVoiceController(
 
         override fun onServiceDisconnected() {
             val sid = activeSessionId
-            if (sid != 0L) {
+            vadSpeechDetected = false
+        synchronized(undoLock) {
+            undoStack.clear()
+        }
+        visualizerFeed.setMode(VoiceVisualizerMode.INACTIVE)
+        if (sid != 0L) {
                 diag(DiagnosticLevel.ERROR, "session=$sid :ml service disconnected during active session")
                 abortSessionWithError("ML voice service restarted; tap mic to resume.")
             }
@@ -384,11 +389,13 @@ class MyboardVoiceController(
         }
         isPrivateSession = isIncognitoMode
         activeModelId = bundle.bundleName
-        lastUndoRecord = null
+        synchronized(undoLock) {
+            undoStack.clear()
+        }
         val startMs = clockMs()
         sessionStartedAtMs = startMs
         lastSpeechActivityMs = startMs
-        lastLevelEmitMs = 0L
+        vadSpeechDetected = false
         sessionAudioChunks = 0
         sessionAudioSamples = 0L
         sessionNonZeroSamples = 0L
@@ -399,8 +406,6 @@ class MyboardVoiceController(
         sessionCommitFailed = false
         sessionStopReason = ""
         loggedIpcSendFailure = false
-        smoothedSpectrum.fill(0f)
-        pendingSpectrumPeak.fill(0f)
 
         diag(
             DiagnosticLevel.INFO,
@@ -434,11 +439,10 @@ class MyboardVoiceController(
         }
 
         val alreadyLoaded = asrBackend.isReady()
+        visualizerFeed.setMode(VoiceVisualizerMode.LISTENING)
         _uiState.value = VoiceUiState.Active(
             isLoadingModel = !alreadyLoaded,
             isTranscribing = false,
-            speechDetected = false,
-            spectrumBars = List(MyboardAudioRecorder.SPECTRUM_BAR_COUNT) { 0f },
             canUndo = false,
         )
 
@@ -541,12 +545,12 @@ class MyboardVoiceController(
         }
         diag(DiagnosticLevel.INFO, "session=$sid stop reason=$reason readyInMl=$readyNow chunks=$sessionAudioChunks")
 
+        vadSpeechDetected = false
+        visualizerFeed.setMode(VoiceVisualizerMode.PROCESSING)
         val current = _uiState.value as? VoiceUiState.Active
         if (current != null) {
             _uiState.value = current.copy(
                 isTranscribing = true,
-                speechDetected = false,
-                spectrumBars = List(MyboardAudioRecorder.SPECTRUM_BAR_COUNT) { 0f },
             )
         }
 
@@ -579,6 +583,11 @@ class MyboardVoiceController(
             clearFeature3AudioLocked()
         }
 
+        vadSpeechDetected = false
+        synchronized(undoLock) {
+            undoStack.clear()
+        }
+        visualizerFeed.setMode(VoiceVisualizerMode.INACTIVE)
         if (sid != 0L) {
             diag(
                 DiagnosticLevel.INFO,
@@ -608,19 +617,34 @@ class MyboardVoiceController(
     }
 
     /**
-     * Reverts the most recently committed voice utterance if the cursor is still right after it.
+     * Reverts the most recently committed voice utterance in the current session if the cursor is
+     * still right after it. Can be invoked repeatedly to step back all the way to the start of the
+     * voice transcription session. Pressing Undo also refreshes the silence auto-stop timer.
      */
     fun undoLastUtterance(): Boolean {
-        val record = lastUndoRecord ?: return false
+        if (isSessionActive) {
+            lastSpeechActivityMs = clockMs()
+        }
+        val record = synchronized(undoLock) { undoStack.lastOrNull() } ?: return false
         val bridge = editorBridge ?: return false
         if (bridge.getCursorOffset() != record.expectedEndOffset) {
-            lastUndoRecord = null
+            synchronized(undoLock) {
+                undoStack.clear()
+            }
             updateCanUndo(false)
             return false
         }
         val undone = bridge.undoVoiceText(record.insertedLength)
-        lastUndoRecord = null
-        updateCanUndo(false)
+        val hasMore = synchronized(undoLock) {
+            if (undoStack.lastOrNull() == record) {
+                undoStack.removeLast()
+            }
+            undoStack.isNotEmpty()
+        }
+        if (isSessionActive) {
+            lastSpeechActivityMs = clockMs()
+        }
+        updateCanUndo(hasMore)
         return undone
     }
 
@@ -635,25 +659,10 @@ class MyboardVoiceController(
             if (s.toInt() != 0) nonZeroInChunk++
         }
 
-        // Accumulate peak voice spectrum across chunks, then emit a calmly smoothed frame ~3.3 Hz.
-        val chunkBars = MyboardAudioRecorder.computeSpectrumBars(chunk)
-        for (i in pendingSpectrumPeak.indices) {
-            if (chunkBars[i] > pendingSpectrumPeak[i]) {
-                pendingSpectrumPeak[i] = chunkBars[i]
-            }
-        }
-        if (now - lastLevelEmitMs >= SPECTRUM_UPDATE_INTERVAL_MS) {
-            lastLevelEmitMs = now
-            val nextBars = ArrayList<Float>(smoothedSpectrum.size)
-            for (i in smoothedSpectrum.indices) {
-                val smoothed = (smoothedSpectrum[i] * 0.45f + pendingSpectrumPeak[i] * 0.55f).coerceIn(0f, 1f)
-                smoothedSpectrum[i] = smoothed
-                pendingSpectrumPeak[i] = 0f
-                nextBars.add(smoothed)
-            }
-            val current = _uiState.value as? VoiceUiState.Active
-            if (current != null && !current.isTranscribing) {
-                _uiState.value = current.copy(spectrumBars = nextBars)
+        if (!stopRequested && activeSessionId == sid) {
+            visualizerFeed.onRmsSample(rms)
+            if (visualizerFeed.currentState == de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerState.LISTENING_ACTIVE) {
+                lastSpeechActivityMs = now
             }
         }
 
@@ -734,13 +743,23 @@ class MyboardVoiceController(
             return
         }
         sessionUtterancesCommitted++
+        lastSpeechActivityMs = clockMs()
         diag(DiagnosticLevel.INFO, "session=$sid committed utterance #$sessionUtterancesCommitted chars=${formatted.length}")
         val endOffset = startOffset + formatted.length
 
-        lastUndoRecord = UndoRecord(
-            insertedLength = formatted.length,
-            expectedEndOffset = endOffset,
-        )
+        synchronized(undoLock) {
+            // If user moved/edited the cursor manually between utterances, keep undo contiguous
+            // from the new insertion point so earlier unrelated edits are never corrupted.
+            if (undoStack.isNotEmpty() && undoStack.last().expectedEndOffset != startOffset) {
+                undoStack.clear()
+            }
+            undoStack.addLast(
+                UndoRecord(
+                    insertedLength = formatted.length,
+                    expectedEndOffset = endOffset,
+                ),
+            )
+        }
 
         val listener = utteranceListener
         if (listener != null) {
@@ -781,6 +800,11 @@ class MyboardVoiceController(
         }
         autoStopJob?.cancel()
         finishTimeoutJob?.cancel()
+        vadSpeechDetected = false
+        synchronized(undoLock) {
+            undoStack.clear()
+        }
+        visualizerFeed.setMode(VoiceVisualizerMode.INACTIVE)
         armIdleUnload()
 
         val durMs = (clockMs() - sessionStartedAtMs).coerceAtLeast(0L)
@@ -823,8 +847,7 @@ class MyboardVoiceController(
         autoStopJob = scope.launch {
             while (activeSessionId == sid && !stopRequested) {
                 delay(500L)
-                val current = _uiState.value as? VoiceUiState.Active
-                if (current?.speechDetected == true) {
+                if (vadSpeechDetected) {
                     lastSpeechActivityMs = clockMs()
                     continue
                 }
@@ -849,6 +872,11 @@ class MyboardVoiceController(
             clearFeature3AudioLocked()
         }
         asrBackend.cancelSession()
+        vadSpeechDetected = false
+        synchronized(undoLock) {
+            undoStack.clear()
+        }
+        visualizerFeed.setMode(VoiceVisualizerMode.INACTIVE)
         armIdleUnload()
         showTransientState(VoiceUiState.Error(message), ERROR_NOTICE_MS)
     }
@@ -937,7 +965,6 @@ class MyboardVoiceController(
         /** Max 30 s retained in-memory ring when a Feature 3 listener is attached. */
         private const val MAX_FEATURE3_RING_SAMPLES = MyboardAsrEngine.SAMPLE_RATE * 30
         private const val SPEECH_RMS_ACTIVITY_THRESHOLD = 0.015f
-        private const val SPECTRUM_UPDATE_INTERVAL_MS = 280L
         private const val TRANSIENT_NOTICE_MS = 3_000L
         private const val ERROR_NOTICE_MS = 6_000L
         /** Safety failsafe only; normal finish closes immediately via onSessionFinished(). */

@@ -25,9 +25,6 @@ import de.teamknowledge.myboard.asr.MyboardAsrEngine
 import de.teamknowledge.myboard.diagnostics.MyboardDiagnosticSink
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.ln
 import kotlin.math.sqrt
 
 /**
@@ -186,8 +183,8 @@ class MyboardAudioRecorder(
 
     companion object {
         private const val TAG = "MyboardAudioRecorder"
-        /** 64 ms at 16 kHz = 1024 samples (2048 bytes PCM16). */
-        const val CHUNK_SAMPLES = 1024
+        /** 32 ms at 16 kHz = 512 samples (1024 bytes PCM16; matches Silero VAD window size). */
+        const val CHUNK_SAMPLES = 512
 
         /** Computes normalized RMS amplitude in `[0f, 1f]` for silence detection & E Ink level step. */
         fun computeRms(samples: ShortArray): Float {
@@ -207,62 +204,5 @@ class MyboardAudioRecorder(
             rms >= 0.015f -> 1
             else -> 0
         }
-
-        /** Center frequencies (Hz) spanning speech formants for a compact symmetric voice spectrum. */
-        private val SPECTRUM_FREQS_HZ = floatArrayOf(
-            180f, 320f, 520f, 820f, 1250f, 1850f, 2600f, 3500f,
-        )
-
-        /**
-         * Computes a lightweight normalized speech spectrum (`0f..1f`) across [SPECTRUM_FREQS_HZ]
-         * using Goertzel DFT on a 256-sample Hann-windowed slice of [samples] (<0.05 ms on ARM64),
-         * then mirrors it into [barCount] symmetrical capsule heights for the Smartbar.
-         */
-        fun computeSpectrumBars(samples: ShortArray, barCount: Int = SPECTRUM_BAR_COUNT): FloatArray {
-            if (samples.isEmpty() || barCount <= 0) return FloatArray(barCount.coerceAtLeast(0))
-            val n = minOf(samples.size, 256)
-            val start = samples.size - n
-            val windowed = FloatArray(n)
-            for (i in 0 until n) {
-                val hann = 0.5f * (1f - cos((2.0 * PI * i) / (n - 1).coerceAtLeast(1)).toFloat())
-                windowed[i] = (samples[start + i] / 32768.0f) * hann
-            }
-
-            val bandEnergies = FloatArray(SPECTRUM_FREQS_HZ.size)
-            for (b in SPECTRUM_FREQS_HZ.indices) {
-                val omega = (2.0 * PI * SPECTRUM_FREQS_HZ[b]) / MyboardAsrEngine.SAMPLE_RATE
-                val coeff = (2.0 * cos(omega)).toFloat()
-                var s0 = 0f
-                var s1 = 0f
-                var s2 = 0f
-                for (i in 0 until n) {
-                    s0 = windowed[i] + coeff * s1 - s2
-                    s2 = s1
-                    s1 = s0
-                }
-                val power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).coerceAtLeast(0f)
-                val mag = sqrt(power) / (n * 0.25f)
-                // Perceptual log compression maps quiet speech cleanly into [0..1].
-                val compressed = (ln(1.0 + mag * 18.0) / ln(1.0 + 18.0)).toFloat().coerceIn(0f, 1f)
-                bandEnergies[b] = compressed
-            }
-
-            // Mirror bands symmetrically from center outward with a gentle modern bell taper.
-            val bars = FloatArray(barCount)
-            val half = (barCount - 1) / 2.0f
-            for (i in 0 until barCount) {
-                val distNorm = if (half > 0f) kotlin.math.abs(i - half) / half else 0f
-                val bandPos = distNorm * (bandEnergies.size - 1)
-                val lo = bandPos.toInt().coerceIn(0, bandEnergies.size - 1)
-                val hi = (lo + 1).coerceAtMost(bandEnergies.size - 1)
-                val frac = bandPos - lo
-                val raw = bandEnergies[lo] * (1f - frac) + bandEnergies[hi] * frac
-                val envelope = 0.45f + 0.55f * cos(distNorm * (PI / 2.0)).toFloat()
-                bars[i] = (raw * envelope).coerceIn(0f, 1f)
-            }
-            return bars
-        }
-
-        const val SPECTRUM_BAR_COUNT = 21
     }
 }

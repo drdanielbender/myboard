@@ -16,7 +16,6 @@
 
 package de.teamknowledge.myboard.voice
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -37,14 +36,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerConfig
+import de.teamknowledge.myboard.voice.visualizer.DotMatrixVoiceVisualizer
+import de.teamknowledge.myboard.voice.visualizer.VoiceVisualizerFeed
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
 import dev.patrickgold.florisboard.ime.theme.FlorisImeUi
 import org.florisboard.lib.snygg.ui.SnyggIcon
@@ -55,12 +54,13 @@ import org.florisboard.lib.snygg.ui.rememberSnyggThemeQuery
  * Compact, minimalist Smartbar dictation strip rendered inside `SmartbarMainRow` at the exact
  * `FlorisImeSizing.smartbarHeight` while keeping the QWERTZ keyboard live underneath.
  *
- * Active dictation displays only a clean, slowly-updated symmetrical voice spectrum (no "Listening"
- * text and no duplicated transcript preview in the Smartbar).
+ * Active dictation displays an ultra-lightweight dot-matrix sine-wave visualizer (instant voice
+ * onset, direct collapse to a flat dotted line on pauses, zero idle timers, zero Smartbar recompositions).
  */
 @Composable
 fun MyboardVoiceSmartbar(
     uiState: VoiceUiState,
+    visualizerFeed: VoiceVisualizerFeed,
     onStop: () -> Unit,
     onCancel: () -> Unit,
     onUndo: () -> Unit,
@@ -94,18 +94,14 @@ fun MyboardVoiceSmartbar(
                     )
                 }
 
-                VoiceSpectrumVisualizer(
-                    bars = uiState.spectrumBars,
-                    color = foreground,
-                    alpha = when {
-                        uiState.isTranscribing -> 0.42f
-                        uiState.isLoadingModel -> 0.72f
-                        else -> 0.95f
-                    },
+                DotMatrixVoiceVisualizer(
+                    feed = visualizerFeed,
+                    config = DotMatrixVisualizerConfig.Smartbar,
+                    foregroundColor = foreground,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                 )
 
                 if (uiState.canUndo) {
@@ -228,59 +224,6 @@ fun MyboardVoiceSmartbar(
             }
 
             VoiceUiState.Idle -> Unit
-        }
-    }
-}
-
-/**
- * Minimalist symmetrical capsule audio spectrum updated calmly (~3.5 Hz) to look crisp on OLED
- * while remaining low-refresh and clean on E Ink displays.
- */
-@Composable
-private fun VoiceSpectrumVisualizer(
-    bars: List<Float>,
-    color: Color,
-    alpha: Float,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier) {
-        val count = bars.size.coerceAtLeast(1)
-        val barWidthPx = 3.dp.toPx()
-        val maxGapPx = 4.dp.toPx()
-        val availableWidth = size.width
-        val totalBarWidth = count * barWidthPx
-        val gapPx = if (count > 1) {
-            ((availableWidth - totalBarWidth) / (count - 1)).coerceIn(1.5.dp.toPx(), maxGapPx)
-        } else {
-            0f
-        }
-        val spectrumWidth = totalBarWidth + gapPx * (count - 1)
-        val startX = ((availableWidth - spectrumWidth) / 2f).coerceAtLeast(0f)
-        val centerY = size.height / 2f
-        val minBarHeight = 3.dp.toPx()
-        val maxBarHeight = size.height.coerceAtLeast(minBarHeight)
-        val radius = CornerRadius(barWidthPx / 2f, barWidthPx / 2f)
-
-        val half = (count - 1) / 2f
-        for (i in 0 until count) {
-            val energy = bars[i].coerceIn(0f, 1f)
-            val distNorm = if (half > 0f) kotlin.math.abs(i - half) / half else 0f
-            // Subtle idle resting curve so the spectrum looks balanced even during brief pauses.
-            val restFraction = 0.14f + 0.08f * (1f - distNorm)
-            val heightFraction = (restFraction + energy * (1f - restFraction)).coerceIn(0f, 1f)
-            val barHeight = (minBarHeight + (maxBarHeight - minBarHeight) * heightFraction)
-                .coerceAtMost(maxBarHeight)
-            val x = startX + i * (barWidthPx + gapPx)
-            val topY = centerY - barHeight / 2f
-            val barAlpha = (alpha * (0.45f + 0.55f * (1f - distNorm * 0.45f) * (0.5f + 0.5f * energy)))
-                .coerceIn(0.25f, 1f)
-
-            drawRoundRect(
-                color = color.copy(alpha = barAlpha),
-                topLeft = Offset(x, topY),
-                size = Size(barWidthPx, barHeight),
-                cornerRadius = radius,
-            )
         }
     }
 }

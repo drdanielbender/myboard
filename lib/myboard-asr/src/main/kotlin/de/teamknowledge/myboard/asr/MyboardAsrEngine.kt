@@ -635,7 +635,7 @@ class MyboardAsrEngine(
         const val SAMPLE_RATE = 16_000
         const val DEFAULT_THREADS = 2
         const val DEFAULT_VAD_THRESHOLD = 0.28f
-        const val DEFAULT_VAD_MIN_SILENCE_SEC = 0.6f
+        const val DEFAULT_VAD_MIN_SILENCE_SEC = 0.35f
         const val DEFAULT_VAD_MIN_SPEECH_SEC = 0.08f
         const val DEFAULT_VAD_MAX_SPEECH_SEC = 20.0f
         const val VAD_WINDOW_SIZE = 512

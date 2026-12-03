@@ -446,9 +446,9 @@ fun MyboardVoiceSettingsScreen() {
                     shapes = ListItemDefaults.segmentedShapes(1, count),
                     title = "VAD utterance pause",
                     valueLabel = { "$it ms" },
-                    min = 400,
+                    min = 200,
                     max = 1500,
-                    stepIncrement = 100,
+                    stepIncrement = 50,
                 )
                 DialogSliderPreference(
                     aiPrefs.voiceAutoStopSilenceSeconds,

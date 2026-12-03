@@ -118,7 +118,7 @@ abstract class MyboardAiPreferenceModel : PreferenceModel() {
     /** Silero VAD minimum silence duration in ms to commit an utterance segment. */
     val voiceVadMinSilenceMs = int(
         key = "myboard_voice__vad_min_silence_ms",
-        default = 600,
+        default = 350,
     )
 
     /** Optional language hint ("auto" | "de" | "en") for Whisper/SenseVoice models. */

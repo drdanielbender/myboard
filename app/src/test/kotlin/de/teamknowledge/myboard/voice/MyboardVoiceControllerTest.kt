@@ -495,4 +495,146 @@ class MyboardVoiceControllerTest {
         testScheduler.runCurrent()
         controller.uiState.value shouldBe VoiceUiState.Idle
     }
+
+    @Test
+    fun `drives visualizer feed from RMS and VAD without emitting extra uiState updates during speech`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val asr = FakeAsrBackend()
+        val audio = FakeAudioSource()
+        var nowMs = 1_000L
+        val controller = MyboardVoiceController(
+            asrBackend = asr,
+            audioSource = audio,
+            residencyCoordinator = MyboardMlResidencyCoordinator(
+                FakeLlm(),
+                asr,
+                12L * 1024 * 1024 * 1024,
+                { MlResidencyPolicy.AUTO },
+            ),
+            configProvider = {
+                MyboardVoiceRuntimeConfig(enabled = true, activeBundle = testBundle, autoStopSilenceSeconds = 0)
+            },
+            hasMicPermission = { true },
+            requestMicPermission = {},
+            openVoiceSettings = {},
+            clockMs = { nowMs },
+            dispatcher = dispatcher,
+        )
+        controller.attachEditorBridge(FakeEditor())
+
+        controller.visualizerFeed.currentState shouldBe
+            de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerState.INACTIVE
+
+        controller.toggleDictation(isPasswordField = false, isIncognitoMode = false)
+        advanceUntilIdle()
+        controller.visualizerFeed.currentState shouldBe
+            de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerState.LISTENING_SILENCE
+
+        val uiStateSnapshot = controller.uiState.value
+        // Emit several loud speech chunks: visualizer transitions to LISTENING_ACTIVE while uiState stays identical.
+        repeat(6) {
+            nowMs += 64L
+            audio.emitChunk(ShortArray(1024) { 6000 })
+        }
+        controller.visualizerFeed.currentState shouldBe
+            de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerState.LISTENING_ACTIVE
+        controller.uiState.value shouldBe uiStateSnapshot
+
+        // Stop dictation -> visualizer enters static PROCESSING state (runCurrent without tripping 20s drain timeout).
+        controller.stopDictation()
+        testScheduler.runCurrent()
+        controller.visualizerFeed.currentState shouldBe
+            de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerState.PROCESSING
+
+        // Finish -> visualizer returns to INACTIVE.
+        asr.listener!!.onSessionFinished()
+        controller.visualizerFeed.currentState shouldBe
+            de.teamknowledge.myboard.voice.visualizer.DotMatrixVisualizerState.INACTIVE
+    }
+
+    @Test
+    fun `supports multi-step undo back to session start and refreshes auto-stop silence timer`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val asr = FakeAsrBackend()
+        val audio = FakeAudioSource()
+        val editor = FakeEditor("Start:")
+        var nowMs = 1_000L
+        val controller = MyboardVoiceController(
+            asrBackend = asr,
+            audioSource = audio,
+            residencyCoordinator = MyboardMlResidencyCoordinator(
+                FakeLlm(),
+                asr,
+                12L * 1024 * 1024 * 1024,
+                { MlResidencyPolicy.AUTO },
+            ),
+            configProvider = {
+                MyboardVoiceRuntimeConfig(
+                    enabled = true,
+                    activeBundle = testBundle,
+                    autoStopSilenceSeconds = 4,
+                )
+            },
+            hasMicPermission = { true },
+            requestMicPermission = {},
+            openVoiceSettings = {},
+            clockMs = { nowMs },
+            dispatcher = dispatcher,
+        )
+        controller.attachEditorBridge(editor)
+
+        // Default VAD pause is shortened to 350 ms.
+        MyboardVoiceRuntimeConfig().vadMinSilenceMs shouldBe 350
+
+        controller.toggleDictation(isPasswordField = false, isIncognitoMode = false)
+        testScheduler.runCurrent()
+
+        // Commit 3 sequential utterances during the same voice session.
+        asr.listener!!.onUtteranceResult("One.", startSample = 0L, sampleCount = 1600L)
+        asr.listener!!.onUtteranceResult("Two.", startSample = 1600L, sampleCount = 1600L)
+        asr.listener!!.onUtteranceResult("Three.", startSample = 3200L, sampleCount = 1600L)
+        editor.text.toString() shouldBe "Start: One. Two. Three."
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Active>().canUndo.shouldBeTrue()
+
+        // Wait 3 seconds (close to 4 s auto-stop), then tap Undo -> reverts "Three." AND refreshes timer!
+        nowMs += 3_000L
+        testScheduler.advanceTimeBy(3_000L)
+        testScheduler.runCurrent()
+        controller.isSessionActive.shouldBeTrue()
+
+        controller.undoLastUtterance().shouldBeTrue()
+        editor.text.toString() shouldBe "Start: One. Two."
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Active>().canUndo.shouldBeTrue()
+
+        // Wait another 3 seconds (6 s total since last speech, but only 3 s since Undo) -> still active!
+        nowMs += 3_000L
+        testScheduler.advanceTimeBy(3_000L)
+        testScheduler.runCurrent()
+        controller.isSessionActive.shouldBeTrue()
+
+        // Dictate a replacement utterance, then undo all the way back to "Start:".
+        asr.listener!!.onUtteranceResult("Replacement.", startSample = 4800L, sampleCount = 1600L)
+        editor.text.toString() shouldBe "Start: One. Two. Replacement."
+
+        controller.undoLastUtterance().shouldBeTrue()
+        editor.text.toString() shouldBe "Start: One. Two."
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Active>().canUndo.shouldBeTrue()
+
+        controller.undoLastUtterance().shouldBeTrue()
+        editor.text.toString() shouldBe "Start: One."
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Active>().canUndo.shouldBeTrue()
+
+        controller.undoLastUtterance().shouldBeTrue()
+        editor.text.toString() shouldBe "Start:"
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Active>().canUndo.shouldBeFalse()
+        controller.undoLastUtterance().shouldBeFalse()
+
+        // Now stop interacting for > 4 s -> auto-stop triggers cleanly.
+        nowMs += 4_500L
+        testScheduler.advanceTimeBy(4_500L)
+        testScheduler.runCurrent()
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Active>().isTranscribing.shouldBeTrue()
+
+        controller.cancelDictation()
+    }
 }

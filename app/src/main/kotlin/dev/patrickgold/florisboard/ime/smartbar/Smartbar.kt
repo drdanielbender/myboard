@@ -343,6 +343,7 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
         if (voiceUiState !is VoiceUiState.Idle) {
             MyboardVoiceSmartbar(
                 uiState = voiceUiState,
+                visualizerFeed = nlpManager.myboardVoiceController.visualizerFeed,
                 onStop = { nlpManager.myboardVoiceController.stopDictation() },
                 onCancel = { nlpManager.myboardVoiceController.cancelDictation() },
                 onUndo = { nlpManager.myboardVoiceController.undoLastUtterance() },
