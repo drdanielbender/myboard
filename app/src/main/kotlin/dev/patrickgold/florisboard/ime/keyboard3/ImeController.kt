@@ -27,6 +27,7 @@ import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
 import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
 import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
 import de.teamknowledge.myboard.nlp.MyboardTextContext
+import de.teamknowledge.myboard.voice.MyboardVoiceBridge
 import dev.patrickgold.florisboard.FlorisImeService
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.ImeUiMode
@@ -100,6 +101,47 @@ class ImeController(
     private var emitInterceptor = AtomicReference<EmitInterceptor?>(null)
     // MYBOARD-TEMP: Bridge to NlpManager/Myboard suggestion & auto-commit hooks.
     var myboardSuggestionBridge: MyboardSuggestionBridge? = null
+    // MYBOARD-TEMP: Bridge to Myboard on-device voice dictation hooks.
+    var myboardVoiceBridge: MyboardVoiceBridge? = null
+
+    // MYBOARD-TEMP: Commits finalized on-device ASR utterance text at the current cursor position.
+    fun commitVoiceText(text: String): Boolean {
+        if (text.isEmpty()) return false
+        var committed = false
+        updateStateBlocking {
+            val plan = MyboardTextContext.planReplaceBeforeCursor(
+                content = state.content,
+                charsToDelete = 0,
+                textToInsert = text,
+            ) ?: return@updateStateBlocking
+            myboardSuggestionBridge?.clearPendingRevert()
+            state.editor.replaceBeforeCursor(0, plan.textToInsert)
+            resetContent(plan.newSelection, plan.newSurroundingText)
+            expectedContentQueue.push(state.content)
+            reevaluateInputShiftState()
+            committed = true
+        }
+        return committed
+    }
+
+    // MYBOARD-TEMP: Reverts the most recently committed voice utterance in one step.
+    fun undoVoiceText(charsToDelete: Int): Boolean {
+        if (charsToDelete <= 0) return false
+        var undone = false
+        updateStateBlocking {
+            val plan = MyboardTextContext.planReplaceBeforeCursor(
+                content = state.content,
+                charsToDelete = charsToDelete,
+                textToInsert = "",
+            ) ?: return@updateStateBlocking
+            state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, "")
+            resetContent(plan.newSelection, plan.newSurroundingText)
+            expectedContentQueue.push(state.content)
+            reevaluateInputShiftState()
+            undone = true
+        }
+        return undone
+    }
 
     val activeTouchModelOptions = combine<Any, TouchModelOptions>(
         prefs.keyboard.numberRow.asFlow(),
@@ -315,6 +357,9 @@ class ImeController(
             expectedContentQueue.clear()
             // MYBOARD-TEMP: Reset auto-commit state and trigger initial suggestions (or flush on private field).
             myboardSuggestionBridge?.resetAutoCommitSession()
+            if (MyboardPrivacyGate.isPasswordField(keyVariation, info.inputAttributes.variation)) {
+                myboardVoiceBridge?.onPasswordFieldEntered()
+            }
             if (isPrivateStart) {
                 myboardSuggestionBridge?.onPrivateSessionEntered()
             } else {
@@ -489,7 +534,19 @@ class ImeController(
                 ImeActions.ToggleResizeMode -> windowController?.editor?.toggleEnabled()
                 ImeActions.CompactLayoutToLeft -> windowController?.actions?.compactLayoutToLeft()
                 ImeActions.CompactLayoutToRight -> windowController?.actions?.compactLayoutToRight()
-                ImeActions.ExternalVoiceInput -> FlorisImeService.switchToVoiceInputMethod()
+                ImeActions.ExternalVoiceInput -> {
+                    // MYBOARD-TEMP: Route Smartbar mic tap to on-device sherpa-onnx ASR when enabled.
+                    val handled = myboardVoiceBridge?.toggleVoiceDictation(
+                        isPasswordField = MyboardPrivacyGate.isPasswordField(
+                            state.flags.keyVariation,
+                            state.editor.info.inputAttributes.variation,
+                        ),
+                        isIncognitoMode = state.flags.isIncognitoMode,
+                    ) == true
+                    if (!handled) {
+                        FlorisImeService.switchToVoiceInputMethod()
+                    }
+                }
                 else -> super.emitDescriptor(descriptor)
             }
             reevaluateInputShiftState()
@@ -730,7 +787,8 @@ class ImeController(
             resetContent()
             state = state.copy(editor = ImeEditor.Disconnected)
             expectedContentQueue.clear()
-            // MYBOARD-TEMP: Clear suggestions, auto-commit session, and arm `:ml` idle timer.
+            // MYBOARD-TEMP: Clear suggestions, auto-commit session, stop active voice, and arm `:ml` idle timer.
+            myboardVoiceBridge?.onFinishInputView()
             myboardSuggestionBridge?.resetAutoCommitSession()
             myboardSuggestionBridge?.onFinishInputView()
         }

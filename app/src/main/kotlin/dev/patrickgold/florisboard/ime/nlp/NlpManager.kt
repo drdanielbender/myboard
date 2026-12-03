@@ -17,9 +17,16 @@
 package dev.patrickgold.florisboard.ime.nlp
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.SystemClock
 import android.util.LruCache
+import de.teamknowledge.myboard.asr.MyboardAsrClient
+import de.teamknowledge.myboard.diagnostics.MyboardDiagnosticLog
 import de.teamknowledge.myboard.llm.MyboardLlmClient
+import de.teamknowledge.myboard.ml.CoordinatedLlmBackend
+import de.teamknowledge.myboard.ml.MlResidencyPolicy
+import de.teamknowledge.myboard.ml.MyboardMlResidencyCoordinator
 import de.teamknowledge.myboard.nlp.AutoCommitDecision
 import de.teamknowledge.myboard.nlp.AutoCommitMode
 import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
@@ -32,6 +39,15 @@ import de.teamknowledge.myboard.nlp.MyboardTextContext
 import de.teamknowledge.myboard.nlp.MyboardTransformerSuggestionProvider
 import de.teamknowledge.myboard.nlp.SmartbarSwitchPolicy
 import de.teamknowledge.myboard.settings.MyboardAiPreferenceStore
+import de.teamknowledge.myboard.voice.MyboardAsrModelRepository
+import de.teamknowledge.myboard.voice.MyboardAudioRecorder
+import de.teamknowledge.myboard.voice.MyboardMicPermissionActivity
+import de.teamknowledge.myboard.voice.MyboardVoiceBridge
+import de.teamknowledge.myboard.voice.MyboardVoiceController
+import de.teamknowledge.myboard.voice.MyboardVoiceEditorBridge
+import de.teamknowledge.myboard.voice.MyboardVoiceRuntimeConfig
+import de.teamknowledge.myboard.voice.VoiceToggleResult
+import dev.patrickgold.florisboard.FlorisImeService
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.clipboardManager
 import dev.patrickgold.florisboard.ime.clipboard.provider.ClipboardItem
@@ -75,12 +91,51 @@ class NlpManager(context: Context) {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val clipboardSuggestionProvider = ClipboardSuggestionProvider(context)
     private val emojiSuggestionProvider = EmojiSuggestionProvider(context)
+    val myboardDiagnosticLog = MyboardDiagnosticLog(
+        context = context,
+        isPrivacySuppressed = {
+            isCurrentSessionPrivate() || runCatching { myboardVoiceController.isPrivateSessionActive }.getOrDefault(false)
+        },
+    )
     val myboardLlmClient = MyboardLlmClient(context)
+    val myboardAsrClient = MyboardAsrClient(
+        context = context,
+        diagnosticObserver = myboardDiagnosticLog::recordRaw,
+    )
     private val myboardModelRepo = MyboardModelRepository(context)
+    private val myboardAsrRepo = MyboardAsrModelRepository(context)
     private val autoCommitRevertTracker = AutoCommitRevertTracker()
+    val myboardMlResidencyCoordinator: MyboardMlResidencyCoordinator = MyboardMlResidencyCoordinator(
+        llmBackend = myboardLlmClient,
+        asrBackend = myboardAsrClient,
+        totalRamBytes = MyboardMlResidencyCoordinator.detectTotalRamBytes(context),
+        policyProvider = {
+            MlResidencyPolicy.fromPref(runCatching { myboardAiPrefs.mlResidencyPolicy.get() }.getOrNull())
+        },
+        isVoiceSessionActive = { myboardVoiceController.isSessionActive },
+        onDiagnostic = myboardDiagnosticLog::recordRaw,
+    )
+    val myboardVoiceController: MyboardVoiceController = MyboardVoiceController(
+        asrBackend = myboardAsrClient,
+        audioSource = MyboardAudioRecorder(myboardDiagnosticLog),
+        residencyCoordinator = myboardMlResidencyCoordinator,
+        configProvider = ::snapshotMyboardVoiceConfig,
+        hasMicPermission = { MyboardMicPermissionActivity.hasMicPermission(appContext) },
+        requestMicPermission = { MyboardMicPermissionActivity.launch(appContext) },
+        openVoiceSettings = {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("ui://florisboard/settings/myboard-voice")).apply {
+                setPackage(appContext.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (runCatching { appContext.startActivity(intent) }.isFailure) {
+                FlorisImeService.launchSettings()
+            }
+        },
+        diagnosticSink = myboardDiagnosticLog,
+    )
     val myboardTransformerProvider: MyboardTransformerSuggestionProvider = MyboardTransformerSuggestionProvider(
         context = context,
-        llmBackend = myboardLlmClient,
+        llmBackend = CoordinatedLlmBackend(myboardLlmClient) { myboardMlResidencyCoordinator },
         configProvider = ::snapshotMyboardAiConfig,
         onRefinedCandidates = { epoch, refined ->
             if (!isCurrentSessionPrivate() && myboardTransformerProvider.isCurrentEpoch(epoch)) {
@@ -147,6 +202,21 @@ class NlpManager(context: Context) {
             assembleCandidates()
         }
         imeController.myboardSuggestionBridge = createMyboardSuggestionBridge()
+        imeController.myboardVoiceBridge = createMyboardVoiceBridge()
+        myboardVoiceController.attachEditorBridge(createMyboardVoiceEditorBridge())
+        scope.launch {
+            MyboardMicPermissionActivity.permissionResults.collect { granted ->
+                val snap = imeController.snapshotState()
+                myboardVoiceController.onMicPermissionResult(
+                    granted = granted,
+                    isPasswordField = MyboardPrivacyGate.isPasswordField(
+                        snap.flags.keyVariation,
+                        snap.editor.info.inputAttributes.variation,
+                    ),
+                    isIncognitoMode = snap.flags.isIncognitoMode,
+                )
+            }
+        }
         scope.launch {
             myboardTransformerProvider.preload(subtypeManager.activeSubtype)
         }
@@ -173,6 +243,52 @@ class NlpManager(context: Context) {
             idleUnloadSeconds = runCatching { myboardAiPrefs.idleUnloadSeconds.get() }.getOrDefault(60),
             debounceMs = runCatching { myboardAiPrefs.debounceMs.get().toLong() }.getOrDefault(105L),
         )
+    }
+
+    private fun snapshotMyboardVoiceConfig(): MyboardVoiceRuntimeConfig {
+        val activeId = runCatching { myboardAiPrefs.activeAsrModelId.get() }.getOrDefault("")
+        val bundle = (if (activeId.isNotBlank()) myboardAsrRepo.getModel(activeId) else null)
+            ?: myboardAsrRepo.listModels().firstOrNull()
+        return MyboardVoiceRuntimeConfig(
+            enabled = runCatching { myboardAiPrefs.voiceEnabled.get() }.getOrDefault(true),
+            activeBundle = bundle?.spec,
+            numThreads = runCatching { myboardAiPrefs.voiceThreads.get() }.getOrDefault(2),
+            idleUnloadSeconds = runCatching { myboardAiPrefs.voiceIdleUnloadSeconds.get() }.getOrDefault(30),
+            autoStopSilenceSeconds = runCatching { myboardAiPrefs.voiceAutoStopSilenceSeconds.get() }.getOrDefault(8),
+            vadMinSilenceMs = runCatching { myboardAiPrefs.voiceVadMinSilenceMs.get() }.getOrDefault(600),
+            languageHint = runCatching { myboardAiPrefs.voiceLanguageHint.get() }.getOrDefault("auto"),
+        )
+    }
+
+    private fun createMyboardVoiceBridge(): MyboardVoiceBridge = object : MyboardVoiceBridge {
+        override fun toggleVoiceDictation(isPasswordField: Boolean, isIncognitoMode: Boolean): Boolean {
+            return myboardVoiceController.toggleDictation(
+                isPasswordField = isPasswordField,
+                isIncognitoMode = isIncognitoMode,
+            ) == VoiceToggleResult.HANDLED
+        }
+
+        override fun onPasswordFieldEntered() {
+            myboardVoiceController.onInputViewFinishedOrPasswordEntered(isPasswordField = true)
+        }
+
+        override fun onFinishInputView() {
+            myboardVoiceController.onInputViewFinishedOrPasswordEntered(isPasswordField = false)
+        }
+    }
+
+    private fun createMyboardVoiceEditorBridge(): MyboardVoiceEditorBridge = object : MyboardVoiceEditorBridge {
+        override fun getTextBeforeCursor(): CharSequence =
+            imeController.snapshotState().content.surroundingText.textBefore
+
+        override fun getCursorOffset(): Int =
+            imeController.snapshotState().content.selection.min
+
+        override fun commitVoiceText(text: String): Boolean =
+            imeController.commitVoiceText(text)
+
+        override fun undoVoiceText(charsToDelete: Int): Boolean =
+            imeController.undoVoiceText(charsToDelete)
     }
 
     fun clearMlKvCache() {

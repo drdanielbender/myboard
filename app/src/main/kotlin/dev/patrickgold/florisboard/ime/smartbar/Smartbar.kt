@@ -56,6 +56,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.unit.dp
 import de.teamknowledge.myboard.settings.MyboardAiPreferenceStore
+import de.teamknowledge.myboard.voice.MyboardVoiceSmartbar
+import de.teamknowledge.myboard.voice.VoiceUiState
 import dev.patrickgold.florisboard.R
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
@@ -151,6 +153,7 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
 
     val imeState by imeController.activeState.collectAsState()
+    val voiceUiState by nlpManager.myboardVoiceController.uiState.collectAsState()
     val inlineSuggestions by NlpInlineAutofill.suggestions.collectAsState()
     LaunchedEffect(inlineSuggestions) {
         // MYBOARD-TEMP: Pass activeCandidates so inline suggestion updates preserve Smartbar state.
@@ -337,6 +340,17 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .height(FlorisImeSizing.smartbarHeight),
     ) {
+        if (voiceUiState !is VoiceUiState.Idle) {
+            MyboardVoiceSmartbar(
+                uiState = voiceUiState,
+                onStop = { nlpManager.myboardVoiceController.stopDictation() },
+                onCancel = { nlpManager.myboardVoiceController.cancelDictation() },
+                onUndo = { nlpManager.myboardVoiceController.undoLastUtterance() },
+                onOpenSettings = { nlpManager.myboardVoiceController.openSettingsFromSmartbar() },
+                onDismissNotice = { nlpManager.myboardVoiceController.dismissNotice() },
+            )
+            return@SnyggRow
+        }
         when (smartbarLayout) {
             SmartbarLayout.SUGGESTIONS_ONLY -> {
                 if (shouldShowInlineSuggestionsUi) {
