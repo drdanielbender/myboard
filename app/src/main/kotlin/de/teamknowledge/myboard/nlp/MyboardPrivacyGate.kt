@@ -53,6 +53,14 @@ object MyboardPrivacyGate {
         if (isIncognitoMode) return true
         if (keyVariation == KeyVariation.PASSWORD) return true
         if (flagNoPersonalizedLearning) return true
+        return isPasswordField(keyVariation, inputVariation)
+    }
+
+    fun isPasswordField(
+        keyVariation: KeyVariation,
+        inputVariation: InputAttributes.Variation,
+    ): Boolean {
+        if (keyVariation == KeyVariation.PASSWORD) return true
         return when (inputVariation) {
             InputAttributes.Variation.PASSWORD,
             InputAttributes.Variation.VISIBLE_PASSWORD,

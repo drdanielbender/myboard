@@ -78,4 +78,52 @@ abstract class MyboardAiPreferenceModel : PreferenceModel() {
         key = "myboard_ai__context_tokens",
         default = 256,
     )
+
+    // --- Feature 2: On-Device Voice Transcription (ASR) ---
+
+    val voiceEnabled = boolean(
+        key = "myboard_voice__enabled",
+        default = true,
+    )
+
+    val activeAsrModelId = string(
+        key = "myboard_voice__active_model_id",
+        default = "",
+    )
+
+    /** Controls `:ml` RAM sharing between LLM and ASR: "auto" | "exclusive" | "co_resident". */
+    val mlResidencyPolicy = string(
+        key = "myboard_ml__residency_policy",
+        default = "auto",
+    )
+
+    /** Defaults to 2 big cores to avoid big.LITTLE stalls; configurable 1..6. */
+    val voiceThreads = int(
+        key = "myboard_voice__threads",
+        default = 2,
+    )
+
+    /** Unload ASR model after 30 s idle to keep 4 GB devices lean. */
+    val voiceIdleUnloadSeconds = int(
+        key = "myboard_voice__idle_unload_seconds",
+        default = 30,
+    )
+
+    /** Auto-stop recording after N seconds of continuous silence (0 = Off). */
+    val voiceAutoStopSilenceSeconds = int(
+        key = "myboard_voice__auto_stop_silence_seconds",
+        default = 8,
+    )
+
+    /** Silero VAD minimum silence duration in ms to commit an utterance segment. */
+    val voiceVadMinSilenceMs = int(
+        key = "myboard_voice__vad_min_silence_ms",
+        default = 600,
+    )
+
+    /** Optional language hint ("auto" | "de" | "en") for Whisper/SenseVoice models. */
+    val voiceLanguageHint = string(
+        key = "myboard_voice__language_hint",
+        default = "auto",
+    )
 }
