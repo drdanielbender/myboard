@@ -97,6 +97,19 @@ class AsrModelInspectorTest {
     }
 
     @Test
+    fun `detects 4bit quantization tag from bundle directory name`(@TempDir tempDir: File) {
+        val bundle = File(tempDir, "sherpa-onnx-nemo-parakeet-ultra-4bit").apply { mkdirs() }
+        File(bundle, "encoder.onnx").writeBytes(ByteArray(128))
+        File(bundle, "decoder.onnx").writeBytes(ByteArray(64))
+        File(bundle, "joiner.onnx").writeBytes(ByteArray(32))
+        File(bundle, "tokens.txt").writeText("<blk> 0\n")
+
+        val valid = AsrModelInspector.inspect(bundle).shouldBeInstanceOf<AsrModelInspector.InspectionResult.Valid>()
+        valid.spec.family shouldBe AsrModelFamily.NEMO_TRANSDUCER
+        valid.spec.quantizationTag shouldBe "INT4"
+    }
+
+    @Test
     fun `serializes and parses metadata roundtrip`() {
         val meta = AsrModelMetadata(
             loaded = true,

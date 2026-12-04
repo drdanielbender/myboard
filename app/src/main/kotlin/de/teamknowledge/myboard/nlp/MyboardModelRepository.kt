@@ -19,6 +19,8 @@ package de.teamknowledge.myboard.nlp
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import de.teamknowledge.myboard.ml.ModelImportProgress
+import de.teamknowledge.myboard.ml.ModelImportStage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -97,20 +99,36 @@ class MyboardModelRepository(
         )
     }
 
-    suspend fun importFromUri(context: Context, uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun importFromUri(
+        context: Context,
+        uri: Uri,
+        onProgress: (ModelImportProgress) -> Unit = {},
+    ): ImportResult = withContext(Dispatchers.IO) {
         if (!modelsDir.exists() && !modelsDir.mkdirs()) {
             return@withContext ImportResult.Error("Could not create private models directory.")
         }
 
-        val rawDisplayName = queryDisplayName(context, uri) ?: "model.gguf"
+        val (rawName, totalBytes) = queryUriMetadata(context, uri)
+        val rawDisplayName = rawName ?: "model.gguf"
         val safeName = sanitizeFileName(rawDisplayName)
         val targetFile = resolveUniqueTargetFile(safeName)
         val tempFile = File(modelsDir, ".import-${System.nanoTime()}.tmp")
+
+        onProgress(
+            ModelImportProgress(
+                stage = ModelImportStage.PREPARING,
+                sourceName = safeName,
+                bytesProcessed = 0L,
+                totalBytes = totalBytes,
+                currentItemName = "Checking GGUF header",
+            ),
+        )
 
         try {
             val input = context.contentResolver.openInputStream(uri)
                 ?: return@withContext ImportResult.Error("Unable to open selected file.")
 
+            var copiedBytes = 0L
             input.use { stream ->
                 val headerBytes = ByteArray(8)
                 val headerRead = readFully(stream, headerBytes)
@@ -122,19 +140,70 @@ class MyboardModelRepository(
                         return@withContext ImportResult.Error(validation.reason)
                     }
                     is HeaderValidation.Valid -> {
+                        var lastEmitMs = 0L
                         FileOutputStream(tempFile).use { out ->
                             out.write(headerBytes, 0, headerRead)
+                            copiedBytes = headerRead.toLong()
+                            onProgress(
+                                ModelImportProgress(
+                                    stage = ModelImportStage.TRANSFERRING,
+                                    sourceName = safeName,
+                                    bytesProcessed = copiedBytes,
+                                    totalBytes = totalBytes,
+                                    currentItemName = "Copying GGUF v${validation.version} weights",
+                                ),
+                            )
                             val buf = ByteArray(64 * 1024)
                             while (true) {
                                 val n = stream.read(buf)
                                 if (n < 0) break
                                 out.write(buf, 0, n)
+                                copiedBytes += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                                    lastEmitMs = now
+                                    onProgress(
+                                        ModelImportProgress(
+                                            stage = ModelImportStage.TRANSFERRING,
+                                            sourceName = safeName,
+                                            bytesProcessed = copiedBytes,
+                                            totalBytes = totalBytes,
+                                            currentItemName = "Copying GGUF v${validation.version} weights",
+                                        ),
+                                    )
+                                }
                             }
                             out.fd.sync()
                         }
                     }
                 }
             }
+
+            onProgress(
+                ModelImportProgress(
+                    stage = ModelImportStage.VALIDATING,
+                    sourceName = safeName,
+                    bytesProcessed = if (totalBytes > 0L) totalBytes else copiedBytes,
+                    totalBytes = totalBytes,
+                    currentItemName = "Verifying GGUF model integrity",
+                ),
+            )
+
+            val tempInspection = inspectModelFile(tempFile)
+            if (tempInspection == null) {
+                tempFile.delete()
+                return@withContext ImportResult.Error("Imported file failed GGUF verification.")
+            }
+
+            onProgress(
+                ModelImportProgress(
+                    stage = ModelImportStage.FINALIZING,
+                    sourceName = safeName,
+                    bytesProcessed = if (totalBytes > 0L) totalBytes else copiedBytes,
+                    totalBytes = totalBytes,
+                    currentItemName = "Installing into offline storage",
+                ),
+            )
 
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.delete()
@@ -167,18 +236,27 @@ class MyboardModelRepository(
         return File(modelsDir, "${stem}_${System.currentTimeMillis()}.gguf")
     }
 
-    private fun queryDisplayName(context: Context, uri: Uri): String? {
+    private fun queryUriMetadata(context: Context, uri: Uri): Pair<String?, Long> {
         return try {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (col >= 0) cursor.getString(col) else null
+                    val nameCol = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol) else null
+                    val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
+                    name to size
                 } else {
-                    null
+                    null to -1L
                 }
-            }
+            } ?: (null to -1L)
         } catch (_: Throwable) {
-            null
+            null to -1L
         }
     }
 
@@ -196,6 +274,7 @@ class MyboardModelRepository(
         const val MODELS_SUBDIR = "myboard/models"
         /** Warn on models > 350 MB because 4 GB baseline devices target ~170-220 MB GGUFs (Gemma-3-270M Q4_K_M). */
         const val RAM_WARNING_THRESHOLD_BYTES = 350L * 1024L * 1024L
+        private const val PROGRESS_THROTTLE_MS = 80L
 
         fun validateGgufHeader(stream: InputStream): HeaderValidation {
             val header = ByteArray(8)

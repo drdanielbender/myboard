@@ -224,9 +224,9 @@ object AsrModelInspector {
         val names = onnxFiles.map { it.name.lowercase() }
         return when {
             names.any { it.contains("int4") || it.contains("q4") || it.contains("4bit") } ||
-                contextHint.contains("int4") -> "INT4"
+                contextHint.contains("int4") || contextHint.contains("4bit") -> "INT4"
             names.any { it.contains("int8") || it.contains("q8") || it.contains("8bit") } ||
-                contextHint.contains("int8") -> "INT8"
+                contextHint.contains("int8") || contextHint.contains("8bit") -> "INT8"
             names.any { it.contains("fp16") } -> "FP16"
             else -> "FP32"
         }

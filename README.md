@@ -1,158 +1,129 @@
-<img align="left" width="80" height="80"
-src=".github/repo_icon.png" alt="App icon">
+# Myboard
 
-# FlorisBoard [![Crowdin](https://badges.crowdin.net/florisboard/localized.svg)](https://crowdin.florisboard.org) [![Matrix badge](https://img.shields.io/badge/chat-%23florisboard%3amatrix.org-blue)](https://matrix.to/#/#florisboard:matrix.org) [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md) [![FlorisBoard CI](https://github.com/florisboard/florisboard/actions/workflows/android.yml/badge.svg?event=push)](https://github.com/florisboard/florisboard/actions/workflows/android.yml)
+**Myboard** (`de.teamknowledge.myboard`) is a strictly offline, bilingual (**German + English**) Android keyboard with on-device transformer word prediction/correction and on-device voice transcription.
 
-**FlorisBoard** is a free and open-source keyboard for Android 8.0+
-devices. It aims at being modern, user-friendly and customizable while
-fully respecting your privacy. Currently in beta state.
+Myboard is a fork of **[FlorisBoard](https://github.com/florisboard/florisboard)** based on upstream `main` (`keyboard3` / `k3lp`, forked from commit `5e84280`). All Myboard-specific functionality is isolated in `de.teamknowledge.myboard.*` packages and dedicated Gradle modules (`:lib:myboard-llm`, `:lib:myboard-asr`), with minimal, documented touchpoints inside upstream FlorisBoard files (see [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md)).
 
-<table>
-<tr>
-<th style="text-align: center; width: 50%">
-<h3>Stable <a href="https://github.com/florisboard/florisboard/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/florisboard/florisboard?sort=semver&display_name=tag&color=28a745"></a></h3>
-</th>
-<th style="text-align: center; width: 50%">
-<h3>Preview <a href="https://github.com/florisboard/florisboard/releases"><img alt="Latest preview release" src="https://img.shields.io/github/v/release/florisboard/florisboard?include_prereleases&sort=semver&display_name=tag&color=fd7e14"></a></h3>
-</th>
-</tr>
-<tr>
-<td style="vertical-align: top">
-<p><i>Major versions only</i><br><br>Updates are more polished, new features are matured and tested through to ensure a stable experience.</p>
-</td>
-<td style="vertical-align: top">
-<p><i>Major + Alpha/Beta/Rc versions</i><br><br>Updates contain new features that may not be fully matured yet and bugs are more likely to occur. Allows you to give early feedback.</p>
-</td>
-</tr>
-<tr>
-<td style="vertical-align: top">
-<p>
-<a href="https://apt.izzysoft.de/fdroid/index/apk/dev.patrickgold.florisboard"><img src="https://gitlab.com/IzzyOnDroid/repo/-/raw/master/assets/IzzyOnDroid.png" height="64" alt="IzzySoft repo badge"></a>
-<a href="https://f-droid.org/packages/dev.patrickgold.florisboard"><img src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png" height="64" alt="F-Droid badge"></a>
-</p>
-<p>
+---
 
-**Google Play**: Join the [FlorisBoard Test Group](https://groups.google.com/g/florisboard-closed-beta-test), then visit the [testing page](https://play.google.com/apps/testing/dev.patrickgold.florisboard). Once joined and installed, updates will be delivered like for any other app. ([Store entry](https://play.google.com/store/apps/details?id=dev.patrickgold.florisboard))
+## Privacy & Offline Architecture
 
-</p>
-<p>
+- **Zero network access by construction**: `android.permission.INTERNET` is explicitly removed at manifest merge time (`tools:node="remove"` in `app/src/main/AndroidManifest.xml`). Every dictionary lookup, transformer forward pass, speech-to-text decode, and model import runs 100% on-device.
+- **Process-isolated ML runtime (`:ml`)**: Native `llama.cpp` and `sherpa-onnx` engines run inside a private, non-exported `:ml` Android service process (`android:exported="false"`), keeping the main `FlorisImeService` responsive and resilient even under low-memory conditions.
+- **Sensitive input & incognito protection (`MyboardPrivacyGate`)**:
+  - Password fields (`KeyVariation.PASSWORD` and sensitive editor attributes), `flagNoPersonalizedLearning`, and Incognito mode immediately suppress predictions and flush the in-memory LLM KV cache.
+  - Voice dictation is hard-blocked in password fields; in Incognito mode, audio buffers are zeroed immediately with zero disk retention or logging.
+- **Metadata-only diagnostics**: The optional in-app Voice & ML diagnostic log records only technical timings, audio RMS, VAD, and IPC events—never typed text, prompts, transcripts, or audio.
 
-**Obtainium**: [Auto-import stable config][obtainium_stable]
+---
 
-</p>
-<p>
+## Implemented Features
 
-**Manual**: Download and install the APK from the release page.
+### 1. On-Device Bilingual Word Prediction & Correction (DE + EN)
+A two-stage hybrid engine combining instant dictionary correction with an optional on-device causal transformer (see [docs/word-prediction-and-correction.md](docs/word-prediction-and-correction.md) for the full design and scoring math):
 
-</p>
-</td>
-<td style="vertical-align: top">
-<p><a href="https://apt.izzysoft.de/fdroid/index/apk/dev.patrickgold.florisboard.beta"><img src="https://gitlab.com/IzzyOnDroid/repo/-/raw/master/assets/IzzyOnDroid.png" height="64" alt="IzzySoft repo badge"></a></p>
-<p>
+- **Simultaneous German + English typing**: Type in German, English, or code-switched sentences on a single layout without switching languages. `SentenceLanguageDetector` maintains a rolling 20-word language bias (`DE`, `EN`, or `BOTH`).
+- **Stage 1 — Fast in-process bilingual dictionary (<2 ms)**:
+  - Bundled compressed German & English frequency wordlists (`de_freq.tsv.gz`, `en_freq.tsv.gz`).
+  - German orthography folding (`ae`/`oe`/`ue`/`ss` ↔ `ä`/`ö`/`ü`/`ß`, diacritic stripping, and German noun capitalization without clobbering valid lowercase English words).
+  - Physical QWERTZ/QWERTY key-proximity weighted Damerau-Levenshtein 1-edit & 2-edit typo correction, apostrophe insertion, and prefix completions.
+- **Stage 2 — On-device `llama.cpp` GGUF transformer (`:lib:myboard-llm`)**:
+  - Pinned `llama.cpp` C++ submodule with `arm64-v8a` NEON + `dotprod` + `fp16` support.
+  - Incremental KV-cache prefix reuse and rollback (`llama_memory_seq_rm`) so normal typing evaluates only newly typed words.
+  - Mid-word contextual prefix injection and candidate reranking, plus post-space next-word prediction.
+  - **Contextual real-word error correction**: General Bayesian noisy-channel override catches adjacent-key and umlaut slips that happen to form another valid word (e.g., `"now I want then"` → `"them"`, `"Ich bin mit sicher"` → `"mir"`).
+- **Non-intrusive auto-commit & safety nets**:
+  - Configurable Space/punctuation/Enter auto-commit (`Off`, high-confidence typo fixes, or most-likely word).
+  - Highlighted auto-commit candidate chip in the Smartbar paired with a one-tap verbatim `keep` chip.
+  - **1-step immediate Backspace revert** restores the original typed word and suppresses re-correction for that word in the current text field.
+- **E Ink & low-RAM optimizations**:
+  - Configurable debounce (`50–250 ms`), top-3 visible diff suppression to avoid redundant Smartbar redraws, `mmap` without `mlock`, configurable CPU threads & context window (`n_ctx`), and automatic idle / `onTrimMemory` unloading.
+  - Transparent fallback to dictionary-only mode whenever no GGUF model is loaded or `:ml` is unloaded.
 
-**Google Play**: Join the [FlorisBoard Test Group](https://groups.google.com/g/florisboard-closed-beta-test), then visit the [preview testing page](https://play.google.com/apps/testing/dev.patrickgold.florisboard.beta). Once joined and installed, updates will be delivered like for any other app. ([Store entry](https://play.google.com/store/apps/details?id=dev.patrickgold.florisboard.beta))
+### 2. On-Device Voice Transcription / ASR (`:lib:myboard-asr`)
+Local, offline speech-to-text powered by `sherpa-onnx` and bundled **Silero VAD**:
 
-</p>
-<p>
+- **Multi-architecture `sherpa-onnx` bundle auto-detection**: Supports NeMo Transducer / Parakeet (`INT4` `MatMulNBits` & `INT8`, with or without external `.onnx.data` weights), Offline & Streaming Zipformer/Conformer Transducers, Whisper, Moonshine, SenseVoice, and NeMo CTC.
+- **4-bit Parakeet Ultra single-package support**: Direct download link for the single-archive 4-bit Parakeet Ultra package (`drdanielbender/sherpa-onnx-nemo-parakeet-ultra-4bit`, ~353 MB) covering simultaneous **DE + EN** (+ 23 European languages) with automatic punctuation and capitalization, alongside INT8 package options.
+- **Zero-wait cold start**: Tapping the Smartbar mic starts 16 kHz `AudioRecord` capture immediately in the foreground IME process while `:ml` loads the ASR model concurrently; buffered PCM frames drain into VAD/ASR once ready so opening syllables are not clipped.
+- **Compact Smartbar dictation bar & dot-matrix sine visualizer**:
+  - Replaces the Smartbar row at exact Smartbar height (zero keyboard jump), keeping the keyboard usable underneath for instant edits and punctuation.
+  - Ultra-lightweight **dot-matrix sine-wave audio visualizer** with adaptive mic-gain normalization, instant voice onset, direct collapse to a flat dotted line on pauses (0 FPS during silence/hidden state), and an E Ink low-refresh preset.
+  - **Smart text joining & multi-step undo**: `VoiceTextFormatter` handles spacing and punctuation against surrounding text; tap Undo repeatedly to revert committed utterances back to session start.
+  - Configurable VAD utterance pause, auto-stop silence timeout, CPU thread count, idle unload timeout, and language hint.
+- **Shared `:ml` RAM residency coordinator (`MyboardMlResidencyCoordinator`)**:
+  - Automatically enforces mutual exclusion between LLM and ASR on `≤6 GB` RAM devices while allowing co-residency on `>6 GB` devices (user-overridable in Settings).
 
-**Obtainium**: [Auto-import preview config][obtainium_preview]
+### 3. Offline Model Management & Live Integration Visualization
+Dedicated **Word Predictions** and **Voice Transcription** settings screens for strictly offline model provisioning via Android's Storage Access Framework (SAF):
 
-</p>
-<p>
+- **Package & model import**: Import `.tar.bz2` / `.tar.gz` / `.tar` / `.zip` ASR archives (with zip-slip path validation), extracted ASR folders, or `.gguf` LLM files directly into app-private storage (`filesDir/myboard/`).
+- **Live Material 3 model integration card**:
+  - Real-time 4-stage pipeline (`Open` → `Extract`/`Copy` → `Verify` → `Install`), smooth determinate percentage & MB progress bar, and active file name telemetry.
+  - Verified completion card displaying quantization/architecture/size badges, verified component checklist (e.g., `Encoder · Decoder · Joiner · Tokens` or `GGUF Header`), and one-tap **Load into :ml now** with live loading feedback.
+  - Enhanced installed-model cards with `NEW` integration highlight, active/standby/loading/ready runtime pills, and a 2-step empty-state setup guide.
 
-**Manual**: Download and install the APK from the release page.
+### 4. `keyboard3` Usability & Ergonomics Enhancements
+Isolated `keyboard3` improvements tracked in [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md) so temporary workarounds can be cleanly retired as upstream FlorisBoard evolves:
 
-</p>
-</td>
-</tr>
-</table>
+- **Spacebar cursor swipe** (`W1`): Slide horizontally on the spacebar to move the text cursor.
+- **Minimal-diff text commits** (`W2`): Trims unchanged UTF-16 prefixes/suffixes on surrogate-safe boundaries so consecutive emojis do not collapse or stretch `ReplacementSpan`s in apps like WhatsApp.
+- **Reliable Backspace & emoji-picker tap tolerance** (`W3`): Refreshes surrounding text during continuous backspacing past the initial context window and adds touch-slop tolerance to compact key buttons.
+- **Period punctuation & top-row number long-press popups** (`W4`): Long-press `.` for `?` (default, bottom-right anchored), `!` to its left, and a bounded multi-row punctuation grid; long-press the top letter row for `1–0` defaults ahead of umlauts/accents when the dedicated number row is off.
+- **Persistent Smartbar collapsed state** (`W6`): Preserves user-collapsed Smartbar preference across suggestion updates.
+- **Long-press Shift for Caps Lock** (`W8`): Hold Shift to engage Caps Lock with haptic feedback and a subtle Caps Lock corner hint on the Shift key.
 
-Beginning with v0.7 FlorisBoard will enter the public beta on Google Play.
+---
 
-## Highlighted features
-- Integrated clipboard manager / history
-- Advanced theming support and customization
-- Integrated extension support (still evolving)
-- Emoji keyboard / history / suggestions
+## Roadmap
 
-> [!IMPORTANT]
-> Word suggestions/spell checking are not included in the current releases
-> and are a major goal for the v0.6 milestone.
+- **Opt-In Fine-Tuning Data Capture**: Local, user-controlled capture of voice audio clips paired with raw ASR transcripts and final user-edited text for personal offline ASR fine-tuning (strictly opt-in, inspectable/deletable/exportable, and disabled in password/sensitive/incognito modes).
 
-Feature roadmap: See [ROADMAP.md](ROADMAP.md)
+---
 
-## Contributing
-Want to contribute to FlorisBoard? That's great to hear! There are lots of
-different ways to help out, please see the [contribution guidelines](CONTRIBUTING.md) for more info.
+## Project Structure
 
-## Addons Store
-The official [Addons Store](https://beta.addons.florisboard.org) offers the possibility for the community to share and download FlorisBoard extensions.
-Instructions on how to publish addons can be found [here](https://docs.florisboard.org/publishing).
+| Module / Path | Purpose |
+| :--- | :--- |
+| `app/src/main/kotlin/de/teamknowledge/myboard/` | Bilingual dictionary & hybrid NLP engine, voice controller & dot-matrix visualizer, `:ml` residency coordinator, diagnostics, settings UI, and `keyboard3` helpers |
+| `:lib:myboard-llm` | Native `llama.cpp` C++/JNI runtime (pinned git submodule) and isolated `:ml` AIDL service (`MyboardMlService`) |
+| `:lib:myboard-asr` | `sherpa-onnx` + Silero VAD runtime, bundle layout inspector, and isolated `:ml` AIDL service (`MyboardAsrService`) |
+| [docs/word-prediction-and-correction.md](docs/word-prediction-and-correction.md) | Detailed technical specification of the hybrid prediction & contextual correction pipeline |
+| [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md) | Registry of all temporary `// MYBOARD-TEMP:` patches and permanent fork touchpoints for upstream merges |
 
-Many thanks to Ali ([@4H1R](https://github.com/4H1R)) for implementing the store!
+---
 
-> [!NOTE]
-> During the initial beta release phase, the Addons Store _will_ only accept theme extensions.
-> Later on we plan to add support for language packs and keyboard extensions.
+## Building from Source
 
-## List of permissions FlorisBoard requests
-Please refer to this [page](https://docs.florisboard.org/permissions)
-to get more information on this topic.
+### Prerequisites
+- Android SDK with `buildTools 36.0.0`, **NDK 29**, and **CMake 4.1.2+**
+- **Rust 1.93+** (with `aarch64-linux-android` target for FlorisBoard's `:lib:native`)
+- Local builds target `arm64-v8a`.
 
-## APK signing certificate hashes
+### Clone, Test, and Build
+```bash
+git clone --recurse-submodules <repo-url>
+cd myboard
 
-The package names and SHA-256 hashes of the signature certificate are listed below, so you can verify both FlorisBoard variants with apksigner by using `apksigner verify --print-certs florisboard-<version>-<track>.apk` when you download the APK.
-If you have [AppVerifier](https://github.com/soupslurpr/AppVerifier) installed, you can alternatively copy both the package name and the hash of the corresponding track and share them to AppVerifier.
+# Run Myboard JVM unit tests
+./gradlew :lib:myboard-asr:testDebugUnitTest :app:testDebugUnitTest --tests "de.teamknowledge.myboard.*"
 
-##### Stable track:
+# Build debug APK
+./gradlew :app:assembleDebug
 
-dev.patrickgold.florisboard<br>
-0B:80:71:64:50:8E:AF:EB:1F:BB:81:5B:E7:A2:3C:77:FE:68:9D:94:B1:43:75:C9:9B:DA:A9:B6:57:7F:D6:D6
-
-##### Preview track:
-
-dev.patrickgold.florisboard.beta<br>
-0B:80:71:64:50:8E:AF:EB:1F:BB:81:5B:E7:A2:3C:77:FE:68:9D:94:B1:43:75:C9:9B:DA:A9:B6:57:7F:D6:D6
-
-
-## Used libraries, components and icons
-* [AndroidX libraries](https://github.com/androidx/androidx) by
-  [Android Jetpack](https://github.com/androidx)
-* [AboutLibraries](https://github.com/mikepenz/AboutLibraries) by
-  [mikepenz](https://github.com/mikepenz)
-* [Google Material icons](https://github.com/google/material-design-icons) by
-  [Google](https://github.com/google)
-* [JetPref preference library](https://github.com/patrickgold/jetpref) by
-  [patrickgold](https://github.com/patrickgold)
-* [KotlinX coroutines library](https://github.com/Kotlin/kotlinx.coroutines) by
-  [Kotlin](https://github.com/Kotlin)
-* [KotlinX serialization library](https://github.com/Kotlin/kotlinx.serialization) by
-  [Kotlin](https://github.com/Kotlin)
-
-Many thanks to [Nikolay Anzarov](https://www.behance.net/nikolayanzarov) ([@BloodRaven0](https://github.com/BloodRaven0)) for designing and providing the main app icons to this project!
-
-## License
-```
-Copyright 2020-2026 The FlorisBoard Contributors
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+# Install via ADB
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Thanks to [The FlorisBoard Contributors](https://github.com/florisboard/florisboard/graphs/contributors) for making this project possible!
+---
 
-<!-- BEGIN SECTION: obtainium_links -->
-<!-- auto-generated link templates, do NOT edit by hand -->
-<!-- see fastlane/update-readme.sh -->
-[obtainium_preview]: https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://app/%7B%22id%22%3A%22dev.patrickgold.florisboard.beta%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fflorisboard%2Fflorisboard%22%2C%22author%22%3A%22florisboard%22%2C%22name%22%3A%22FlorisBoard%20Preview%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Atrue%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22preview%5C%22%7D%22%7D%0A
-[obtainium_stable]: https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://app/%7B%22id%22%3A%22dev.patrickgold.florisboard%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fflorisboard%2Fflorisboard%22%2C%22author%22%3A%22florisboard%22%2C%22name%22%3A%22FlorisBoard%20Stable%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22stable%5C%22%7D%22%7D%0A
-<!-- END SECTION: obtainium_links -->
+## License & Acknowledgments
+
+Myboard is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)), matching upstream FlorisBoard.
+
+Built on and powered by:
+- **[FlorisBoard](https://github.com/florisboard/florisboard)** — upstream open-source Android keyboard (`keyboard3` / `k3lp`)
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — on-device GGUF transformer inference
+- **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)** & **ONNX Runtime** — on-device speech recognition
+- **[Silero VAD](https://github.com/snakers4/silero-vad)** — lightweight voice activity detection (MIT)
+- Open-licensed German and English frequency wordlists (see `app/src/main/assets/myboard/dict/ATTRIBUTION.md`)

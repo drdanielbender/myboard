@@ -37,17 +37,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FileCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.KeyboardVoice
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -68,24 +64,28 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import de.teamknowledge.myboard.asr.AsrBundleSpec
 import de.teamknowledge.myboard.asr.AsrServiceStatus
 import de.teamknowledge.myboard.asr.MyboardAsrEngine
 import de.teamknowledge.myboard.diagnostics.DiagnosticLevel
 import de.teamknowledge.myboard.ml.MlResidencyPolicy
+import de.teamknowledge.myboard.ml.ModelImportProgress
+import de.teamknowledge.myboard.ml.ModelImportStage
 import de.teamknowledge.myboard.nlp.MyboardModelRepository
 import de.teamknowledge.myboard.voice.MyboardAsrModelRepository
 import de.teamknowledge.myboard.voice.MyboardMicPermissionActivity
 import dev.patrickgold.florisboard.app.components.FlorisScreenNg
 import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
 import dev.patrickgold.florisboard.app.components.SegmentedListColumn
+import dev.patrickgold.florisboard.app.components.SegmentedListTitle
 import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import dev.patrickgold.jetpref.datastore.ui.DialogSliderPreference
 import dev.patrickgold.jetpref.datastore.ui.ExperimentalJetPrefDatastoreUi
 import dev.patrickgold.jetpref.datastore.ui.Preference
 import dev.patrickgold.jetpref.datastore.ui.SwitchPreference
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import org.florisboard.lib.compose.FlorisErrorCard
 import org.florisboard.lib.compose.FlorisWarningCard
 
 @OptIn(ExperimentalJetPrefDatastoreUi::class)
@@ -118,10 +118,12 @@ fun MyboardVoiceSettingsScreen() {
     }
 
     var importedAsrModels by remember { mutableStateOf(asrRepository.listModels()) }
-    var asrImportStatusMessage by remember { mutableStateOf<String?>(null) }
-    var asrImportErrorMessage by remember { mutableStateOf<String?>(null) }
-    var isImportingAsr by remember { mutableStateOf(false) }
-    var clickedInt4Downloads by remember { mutableStateOf(setOf<String>()) }
+    val integrationStateFlow = remember {
+        MutableStateFlow<ModelIntegrationUiState>(ModelIntegrationUiState.Idle)
+    }
+    val integrationState by integrationStateFlow.collectAsState()
+    var newlyIntegratedModelId by remember { mutableStateOf<String?>(null) }
+    val isImportingAsr = integrationState is ModelIntegrationUiState.InProgress
     var hasMicPermission by remember { mutableStateOf(MyboardMicPermissionActivity.hasMicPermission(context)) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -135,22 +137,33 @@ fun MyboardVoiceSettingsScreen() {
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            isImportingAsr = true
-            asrImportErrorMessage = null
-            asrImportStatusMessage = "Extracting & validating ASR archive..."
-            when (val result = asrRepository.importArchiveFromUri(context, uri)) {
+            integrationStateFlow.value = ModelIntegrationUiState.InProgress(
+                progress = ModelImportProgress(
+                    stage = ModelImportStage.PREPARING,
+                    sourceName = "ASR package archive",
+                ),
+                transferVerb = "Extracting",
+            )
+            val result = asrRepository.importArchiveFromUri(context, uri) { progress ->
+                integrationStateFlow.value = ModelIntegrationUiState.InProgress(
+                    progress = progress,
+                    transferVerb = "Extracting",
+                )
+            }
+            when (result) {
                 is MyboardAsrModelRepository.ImportResult.Success -> {
                     importedAsrModels = asrRepository.listModels()
                     aiPrefs.activeAsrModelId.set(result.model.id)
-                    asrImportStatusMessage = "Imported ${result.model.id} (${result.model.spec.summaryLabel}, " +
-                        "${MyboardModelRepository.formatByteSize(result.model.spec.totalSizeBytes)})."
+                    newlyIntegratedModelId = result.model.id
+                    integrationStateFlow.value = buildAsrCompletedState(result.model)
                 }
                 is MyboardAsrModelRepository.ImportResult.Error -> {
-                    asrImportStatusMessage = null
-                    asrImportErrorMessage = result.message
+                    integrationStateFlow.value = ModelIntegrationUiState.Failed(
+                        title = "ASR package import failed",
+                        message = result.message,
+                    )
                 }
             }
-            isImportingAsr = false
         }
     }
 
@@ -159,68 +172,69 @@ fun MyboardVoiceSettingsScreen() {
     ) { treeUri ->
         if (treeUri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            isImportingAsr = true
-            asrImportErrorMessage = null
-            asrImportStatusMessage = "Copying & validating ASR model folder..."
-            when (val result = asrRepository.importDirectoryFromTreeUri(context, treeUri)) {
+            integrationStateFlow.value = ModelIntegrationUiState.InProgress(
+                progress = ModelImportProgress(
+                    stage = ModelImportStage.PREPARING,
+                    sourceName = "ASR model folder",
+                ),
+                transferVerb = "Copying",
+            )
+            val result = asrRepository.importDirectoryFromTreeUri(context, treeUri) { progress ->
+                integrationStateFlow.value = ModelIntegrationUiState.InProgress(
+                    progress = progress,
+                    transferVerb = "Copying",
+                )
+            }
+            when (result) {
                 is MyboardAsrModelRepository.ImportResult.Success -> {
                     importedAsrModels = asrRepository.listModels()
                     aiPrefs.activeAsrModelId.set(result.model.id)
-                    asrImportStatusMessage = "Imported ${result.model.id} (${result.model.spec.summaryLabel}, " +
-                        "${MyboardModelRepository.formatByteSize(result.model.spec.totalSizeBytes)})."
+                    newlyIntegratedModelId = result.model.id
+                    integrationStateFlow.value = buildAsrCompletedState(result.model)
                 }
                 is MyboardAsrModelRepository.ImportResult.Error -> {
-                    asrImportStatusMessage = null
-                    asrImportErrorMessage = result.message
+                    integrationStateFlow.value = ModelIntegrationUiState.Failed(
+                        title = "ASR folder import failed",
+                        message = result.message,
+                    )
                 }
             }
-            isImportingAsr = false
-        }
-    }
-
-    val openAsrMultiFilesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            isImportingAsr = true
-            asrImportErrorMessage = null
-            asrImportStatusMessage = "Importing ${uris.size} selected ASR files..."
-            when (val result = asrRepository.importFilesFromUris(context, uris)) {
-                is MyboardAsrModelRepository.ImportResult.Success -> {
-                    importedAsrModels = asrRepository.listModels()
-                    aiPrefs.activeAsrModelId.set(result.model.id)
-                    asrImportStatusMessage = "Imported ${result.model.id} (${result.model.spec.summaryLabel}, " +
-                        "${MyboardModelRepository.formatByteSize(result.model.spec.totalSizeBytes)})."
-                }
-                is MyboardAsrModelRepository.ImportResult.Error -> {
-                    asrImportStatusMessage = null
-                    asrImportErrorMessage = result.message
-                }
-            }
-            isImportingAsr = false
         }
     }
 
     val activeAsrModel = importedAsrModels.firstOrNull { it.id == activeAsrId }
         ?: importedAsrModels.firstOrNull()
     val currentResidencyPolicy = MlResidencyPolicy.fromPref(residencyPolicyPref)
+    val asrRuntimeVisualState = when (asrStatus) {
+        AsrServiceStatus.CONNECTING, AsrServiceStatus.LOADING -> ModelRuntimeVisualState.LOADING
+        AsrServiceStatus.READY -> ModelRuntimeVisualState.READY
+        AsrServiceStatus.ERROR -> ModelRuntimeVisualState.ERROR
+        AsrServiceStatus.DISCONNECTED, AsrServiceStatus.IDLE_UNLOADED -> ModelRuntimeVisualState.IDLE
+    }
+
+    val loadModelIntoRuntime: (MyboardAsrModelRepository.ImportedAsrModel) -> Unit = { model ->
+        scope.launch {
+            residencyCoordinator.prepareForAsrLoad()
+            asrClient.ensureModelLoaded(
+                bundleDir = model.spec.bundleDir,
+                numThreads = voiceThreads,
+                vadThreshold = MyboardAsrEngine.DEFAULT_VAD_THRESHOLD,
+                vadMinSilenceSec = (voiceVadMinSilenceMs / 1000.0f).coerceIn(0.2f, 2.5f),
+                vadMaxSpeechSec = MyboardAsrEngine.DEFAULT_VAD_MAX_SPEECH_SEC,
+                languageHint = voiceLanguageHint,
+            )
+        }
+    }
 
     FlorisScreenNg(
         title = "Voice Transcription",
         previewFieldVisible = true,
     ) { contentPadding ->
         ScrollableScreenColumn(contentPadding) {
-            if (asrImportErrorMessage != null) {
-                FlorisErrorCard(
-                    text = asrImportErrorMessage!!,
-                    onClick = { asrImportErrorMessage = null },
-                )
-            }
             if (activeAsrModel != null && activeAsrModel.exceedsBaselineRamWarning) {
                 FlorisWarningCard(
                     text = "Selected ASR bundle is ${MyboardModelRepository.formatByteSize(activeAsrModel.spec.totalSizeBytes)}. " +
-                        "On 4 GB devices, a 4-bit Parakeet model with RAM-adaptive mutual exclusion is recommended.",
+                        "On 4 GB devices, the 4-bit Parakeet Ultra package with RAM-adaptive mutual exclusion is recommended.",
                 )
             }
 
@@ -287,22 +301,11 @@ fun MyboardVoiceSettingsScreen() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
-                        onClick = {
-                            scope.launch {
-                                residencyCoordinator.prepareForAsrLoad()
-                                asrClient.ensureModelLoaded(
-                                    bundleDir = activeAsrModel.spec.bundleDir,
-                                    numThreads = voiceThreads,
-                                    vadThreshold = MyboardAsrEngine.DEFAULT_VAD_THRESHOLD,
-                                    vadMinSilenceSec = (voiceVadMinSilenceMs / 1000.0f).coerceIn(0.2f, 2.5f),
-                                    vadMaxSpeechSec = MyboardAsrEngine.DEFAULT_VAD_MAX_SPEECH_SEC,
-                                    languageHint = voiceLanguageHint,
-                                )
-                            }
-                        },
+                        onClick = { loadModelIntoRuntime(activeAsrModel) },
+                        enabled = asrRuntimeVisualState != ModelRuntimeVisualState.LOADING,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Load ASR")
+                        Text(if (asrRuntimeVisualState == ModelRuntimeVisualState.LOADING) "Loading..." else "Load ASR")
                     }
                     OutlinedButton(
                         onClick = { asrClient.unloadModel() },
@@ -313,47 +316,28 @@ fun MyboardVoiceSettingsScreen() {
                 }
             }
 
-            SegmentedListColumn(title = "Parakeet Ultra INT4 — 3-Click Download (~391 MB)") {
-                val int4Rows = 4
-                PARAKEET_ULTRA_INT4_FILES.forEachIndexed { idx, file ->
-                    val clicked = file.name in clickedInt4Downloads
-                    Preference(
-                        shapes = ListItemDefaults.segmentedShapes(idx, int4Rows),
-                        icon = if (clicked) Icons.Default.CheckCircle else Icons.Default.Download,
-                        title = "${idx + 1}. Download ${file.name} (${file.sizeLabel})",
-                        summary = file.summary,
-                        onClick = {
-                            clickedInt4Downloads = clickedInt4Downloads + file.name
-                            runCatching { uriHandler.openUri(file.url) }
-                        },
-                    )
-                }
-                Preference(
-                    shapes = ListItemDefaults.segmentedShapes(3, int4Rows),
-                    icon = Icons.Default.FileCopy,
-                    title = if (isImportingAsr) "Importing ASR files..." else "Import 3 downloaded files (multi-select)",
-                    summary = "Select the 3 downloaded .onnx files in Downloads/ — Myboard supplies tokens.txt automatically.",
-                    onClick = {
-                        if (!isImportingAsr) {
-                            openAsrMultiFilesLauncher.launch(arrayOf("*/*"))
-                        }
-                    },
-                )
-            }
-
-            SegmentedListColumn(title = "Single-Archive Downloads & Installed Models") {
-                val totalRows = 5 + importedAsrModels.size
+            SegmentedListColumn(title = "Download & Import ASR Package") {
+                val totalRows = 6
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(0, totalRows),
                     icon = Icons.Default.Download,
+                    title = "Download Parakeet Ultra 4-bit .tar.bz2 (Recommended)",
+                    summary = "Single package on Hugging Face (~353 MB, DE+EN + 23 EU languages, auto punctuation). Best accuracy & RAM balance — then tap Import archive below.",
+                    onClick = {
+                        runCatching { uriHandler.openUri(PARAKEET_ULTRA_INT4_ARCHIVE_HF_URL) }
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(1, totalRows),
+                    icon = Icons.Default.Download,
                     title = "Download Parakeet Redux INT8 .tar.bz2 (Official)",
-                    summary = "Lightweight single archive (~313 MB, DE+EN + 23 EU languages, auto punctuation). Recommended for 4 GB devices — tap Import archive below.",
+                    summary = "Lightweight single archive (~313 MB, DE+EN + 23 EU languages, auto punctuation). Compact alternative for 4 GB devices.",
                     onClick = {
                         runCatching { uriHandler.openUri(PARAKEET_REDUX_INT8_ARCHIVE_URL) }
                     },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(1, totalRows),
+                    shapes = ListItemDefaults.segmentedShapes(2, totalRows),
                     icon = Icons.Default.Download,
                     title = "Download Parakeet Ultra INT8 .tar.bz2 (Hugging Face)",
                     summary = "Direct single-archive download (~464 MB, highest DE+EN accuracy, auto punctuation). Then tap Import archive below.",
@@ -362,7 +346,7 @@ fun MyboardVoiceSettingsScreen() {
                     },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(2, totalRows),
+                    shapes = ListItemDefaults.segmentedShapes(3, totalRows),
                     icon = Icons.Default.Download,
                     title = "Download Parakeet Ultra INT8 .tar.bz2 (Official GitHub)",
                     summary = "Official k2-fsa/sherpa-onnx single archive (~465 MB, DE+EN + 23 EU languages). Then tap Import archive below.",
@@ -371,11 +355,14 @@ fun MyboardVoiceSettingsScreen() {
                     },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(3, totalRows),
+                    shapes = ListItemDefaults.segmentedShapes(4, totalRows),
                     icon = Icons.Default.Archive,
-                    title = if (isImportingAsr) "Importing ASR bundle..." else "Import ASR archive (.tar.bz2 / .zip)",
-                    summary = asrImportStatusMessage
-                        ?: "Pick a downloaded sherpa-onnx archive (e.g. parakeet-ultra .tar.bz2). Extracted & validated offline.",
+                    title = if (isImportingAsr) "Integrating ASR package..." else "Import ASR archive (.tar.bz2 / .zip)",
+                    summary = if (isImportingAsr) {
+                        "Extraction & verification in progress below."
+                    } else {
+                        "Pick a downloaded sherpa-onnx package archive (e.g. parakeet-ultra-4bit .tar.bz2). Extracted & verified offline."
+                    },
                     onClick = {
                         if (!isImportingAsr) {
                             openAsrArchiveLauncher.launch(arrayOf("*/*"))
@@ -383,49 +370,77 @@ fun MyboardVoiceSettingsScreen() {
                     },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(4, totalRows),
+                    shapes = ListItemDefaults.segmentedShapes(5, totalRows),
                     icon = Icons.Default.FolderOpen,
                     title = "Import extracted ASR folder",
-                    summary = "Pick a folder containing encoder*.onnx, decoder*.onnx, joiner*.onnx & tokens.txt (plus optional .onnx.data).",
+                    summary = "Pick an already-extracted package folder containing encoder/decoder/joiner .onnx & tokens.txt.",
                     onClick = {
                         if (!isImportingAsr) {
                             openAsrFolderLauncher.launch(null)
                         }
                     },
                 )
-                importedAsrModels.forEachIndexed { idx, model ->
-                    val isSelected = model.id == activeAsrModel?.id
-                    Preference(
-                        shapes = ListItemDefaults.segmentedShapes(5 + idx, totalRows),
-                        icon = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                        title = model.id,
-                        summary = "${model.spec.summaryLabel} · ${MyboardModelRepository.formatByteSize(model.spec.totalSizeBytes)}" +
-                            if (isSelected) " · Active" else "",
-                        onClick = {
-                            scope.launch {
-                                aiPrefs.activeAsrModelId.set(model.id)
-                            }
-                        },
-                        trailing = {
-                            IconButton(
-                                onClick = {
-                                    scope.launch {
-                                        if (isSelected) {
-                                            aiPrefs.activeAsrModelId.set("")
-                                            asrClient.unloadModel()
-                                        }
-                                        asrRepository.deleteModel(model.id)
-                                        importedAsrModels = asrRepository.listModels()
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Delete ASR model",
-                                )
-                            }
-                        },
+            }
+
+            ModelIntegrationStatusCard(
+                state = integrationState,
+                runtimeState = asrRuntimeVisualState,
+                canLoadModel = activeAsrModel != null,
+                onLoadNow = {
+                    val targetModel = activeAsrModel ?: return@ModelIntegrationStatusCard
+                    loadModelIntoRuntime(targetModel)
+                },
+                onDismiss = {
+                    integrationStateFlow.value = ModelIntegrationUiState.Idle
+                },
+            )
+
+            SegmentedListTitle(title = "Installed ASR Models (${importedAsrModels.size})")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (importedAsrModels.isEmpty()) {
+                    EmptyModelsGuideCard(
+                        title = "No offline voice model integrated yet",
+                        step1 = "Download the Parakeet Ultra 4-bit .tar.bz2 package above in your browser.",
+                        step2 = "Tap \"Import ASR archive\" to extract, verify, and activate it strictly offline.",
                     )
+                } else {
+                    importedAsrModels.forEach { model ->
+                        val isSelected = model.id == activeAsrModel?.id
+                        InstalledModelCard(
+                            title = model.id,
+                            subtitle = buildAsrVerifiedComponents(model.spec).joinToString(" · "),
+                            badges = buildAsrModelBadges(model.spec),
+                            isActive = isSelected,
+                            isNewlyIntegrated = model.id == newlyIntegratedModelId,
+                            runtimeState = if (isSelected) asrRuntimeVisualState else ModelRuntimeVisualState.IDLE,
+                            onSelect = {
+                                scope.launch {
+                                    aiPrefs.activeAsrModelId.set(model.id)
+                                }
+                            },
+                            onDelete = {
+                                scope.launch {
+                                    if (isSelected) {
+                                        aiPrefs.activeAsrModelId.set("")
+                                        asrClient.unloadModel()
+                                    }
+                                    if (newlyIntegratedModelId == model.id) {
+                                        newlyIntegratedModelId = null
+                                        if ((integrationState as? ModelIntegrationUiState.Completed)?.modelId == model.id) {
+                                            integrationStateFlow.value = ModelIntegrationUiState.Idle
+                                        }
+                                    }
+                                    asrRepository.deleteModel(model.id)
+                                    importedAsrModels = asrRepository.listModels()
+                                }
+                            },
+                        )
+                    }
                 }
             }
 
@@ -589,38 +604,8 @@ fun MyboardVoiceSettingsScreen() {
     }
 }
 
-private data class DirectModelFile(
-    val name: String,
-    val sizeLabel: String,
-    val summary: String,
-    val url: String,
-)
-
-private const val PARAKEET_ULTRA_INT4_REPO = "threebobss/parakeet-tdt-0.6b-v3-int4-sherpa"
-private const val PARAKEET_ULTRA_INT4_REV = "668eec7e47652c8b90739ca901edb3c1b9ded718"
-private const val PARAKEET_ULTRA_INT4_RESOLVE =
-    "https://huggingface.co/$PARAKEET_ULTRA_INT4_REPO/resolve/$PARAKEET_ULTRA_INT4_REV"
-
-private val PARAKEET_ULTRA_INT4_FILES = listOf(
-    DirectModelFile(
-        name = "encoder.int4.onnx",
-        sizeLabel = "~373 MB",
-        summary = "1-tap binary download to Downloads/ (4-bit FastConformer encoder)",
-        url = "$PARAKEET_ULTRA_INT4_RESOLVE/encoder.int4.onnx?download=true",
-    ),
-    DirectModelFile(
-        name = "decoder.int8.onnx",
-        sizeLabel = "~11 MB",
-        summary = "1-tap binary download to Downloads/",
-        url = "$PARAKEET_ULTRA_INT4_RESOLVE/decoder.int8.onnx?download=true",
-    ),
-    DirectModelFile(
-        name = "joiner.int8.onnx",
-        sizeLabel = "~6 MB",
-        summary = "1-tap binary download to Downloads/ (tokens.txt is bundled in Myboard)",
-        url = "$PARAKEET_ULTRA_INT4_RESOLVE/joiner.int8.onnx?download=true",
-    ),
-)
+private const val PARAKEET_ULTRA_INT4_ARCHIVE_HF_URL =
+    "https://huggingface.co/drdanielbender/sherpa-onnx-nemo-parakeet-ultra-4bit/resolve/main/sherpa-onnx-nemo-parakeet-ultra-4bit.tar.bz2?download=true"
 
 private const val PARAKEET_REDUX_INT8_ARCHIVE_URL =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-redux-int8.tar.bz2"
@@ -630,6 +615,54 @@ private const val PARAKEET_ULTRA_INT8_ARCHIVE_HF_URL =
 
 private const val PARAKEET_ULTRA_INT8_ARCHIVE_GH_URL =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8.tar.bz2"
+
+private fun buildAsrModelBadges(spec: AsrBundleSpec): List<ModelBadge> = buildList {
+    if (spec.quantizationTag.isNotBlank()) {
+        add(
+            ModelBadge(
+                label = spec.quantizationTag,
+                style = ModelBadgeStyle.PRIMARY,
+            ),
+        )
+    }
+    add(
+        ModelBadge(
+            label = spec.family.displayName,
+            style = ModelBadgeStyle.SECONDARY,
+        ),
+    )
+    add(
+        ModelBadge(
+            label = MyboardModelRepository.formatByteSize(spec.totalSizeBytes),
+            style = ModelBadgeStyle.NEUTRAL,
+        ),
+    )
+}
+
+private fun buildAsrVerifiedComponents(spec: AsrBundleSpec): List<String> = buildList {
+    if (spec.encoderPath.isNotBlank()) add("Encoder")
+    if (spec.decoderPath.isNotBlank()) add("Decoder")
+    if (spec.joinerPath.isNotBlank()) add("Joiner")
+    if (spec.singleModelPath.isNotBlank()) add("Model")
+    if (spec.mergedDecoderPath.isNotBlank()) add("Merged Decoder")
+    if (spec.preprocessorPath.isNotBlank()) add("Preprocessor")
+    if (spec.hasExternalDataFiles) add("External Weights")
+    if (spec.tokensPath.isNotBlank()) add("Tokens")
+}
+
+private fun buildAsrCompletedState(
+    model: MyboardAsrModelRepository.ImportedAsrModel,
+): ModelIntegrationUiState.Completed = ModelIntegrationUiState.Completed(
+    modelId = model.id,
+    displayName = model.id,
+    badges = buildAsrModelBadges(model.spec) + ModelBadge(
+        label = "Offline Verified",
+        style = ModelBadgeStyle.TERTIARY,
+        icon = Icons.Default.VerifiedUser,
+    ),
+    verifiedComponents = buildAsrVerifiedComponents(model.spec),
+    summaryLine = "Activated as your default offline ASR bundle. Verified components:",
+)
 
 private fun buildAsrStatusSummary(
     status: AsrServiceStatus,

@@ -22,6 +22,8 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import de.teamknowledge.myboard.asr.AsrBundleSpec
 import de.teamknowledge.myboard.asr.AsrModelInspector
+import de.teamknowledge.myboard.ml.ModelImportProgress
+import de.teamknowledge.myboard.ml.ModelImportStage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.ArchiveInputStream
@@ -32,19 +34,20 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.PushbackInputStream
 
 /**
- * Strictly offline repository for user-imported `sherpa-onnx` ASR model bundles under
+ * Strictly offline repository for user-imported `sherpa-onnx` ASR model packages under
  * `filesDir/myboard/asr-models/`.
  *
  * Supports:
- * - Archive import via SAF `OpenDocument` (`.tar.bz2`, `.tbz2`, `.tar.gz`, `.tgz`, `.tar`, `.zip`)
- * - Extracted folder import via SAF `OpenDocumentTree`
- * - Strict zip-slip canonical path validation and automatic `sherpa-onnx` layout inspection
- *   (including `parakeet-ultra-int4` with `.int4.onnx` and optional `.onnx.data`).
+ * - Single-package archive import via SAF `OpenDocument` (`.tar.bz2`, `.tbz2`, `.tar.gz`, `.tgz`, `.tar`, `.zip`)
+ * - Extracted package folder import via SAF `OpenDocumentTree`
+ * - Strict zip-slip canonical path validation, live progress reporting, and automatic
+ *   `sherpa-onnx` layout inspection (including `parakeet-ultra-4bit` with `.int4.onnx` and optional `.onnx.data`).
  */
 class MyboardAsrModelRepository(
     private val modelsRootDir: File,
@@ -61,6 +64,16 @@ class MyboardAsrModelRepository(
         data class Success(val model: ImportedAsrModel) : ImportResult
         data class Error(val message: String) : ImportResult
     }
+
+    private data class UriMetadata(
+        val displayName: String?,
+        val sizeBytes: Long,
+    )
+
+    private data class TreeScanStats(
+        val fileCount: Int,
+        val totalBytes: Long,
+    )
 
     fun listModels(): List<ImportedAsrModel> {
         if (!modelsRootDir.isDirectory) return emptyList()
@@ -92,26 +105,90 @@ class MyboardAsrModelRepository(
         )
     }
 
-    suspend fun importArchiveFromUri(context: Context, uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun importArchiveFromUri(
+        context: Context,
+        uri: Uri,
+        onProgress: (ModelImportProgress) -> Unit = {},
+    ): ImportResult = withContext(Dispatchers.IO) {
         if (!modelsRootDir.exists() && !modelsRootDir.mkdirs()) {
             return@withContext ImportResult.Error("Could not create private ASR models directory.")
         }
 
-        val displayName = queryDisplayName(context, uri) ?: "asr-model.tar.bz2"
+        val metadata = queryUriMetadata(context, uri)
+        val displayName = metadata.displayName ?: "asr-model.tar.bz2"
+        val totalBytes = metadata.sizeBytes
         val baseId = sanitizeBundleName(stripArchiveExtensions(displayName))
         val stagingDir = File(modelsRootDir, ".import-${System.nanoTime()}.tmp")
         if (!stagingDir.mkdirs()) {
             return@withContext ImportResult.Error("Could not create temporary staging folder.")
         }
 
+        onProgress(
+            ModelImportProgress(
+                stage = ModelImportStage.PREPARING,
+                sourceName = displayName,
+                bytesProcessed = 0L,
+                totalBytes = totalBytes,
+            ),
+        )
+
         try {
             val stream = context.contentResolver.openInputStream(uri)
                 ?: return@withContext ImportResult.Error("Unable to open selected archive.")
 
+            var extractedFiles = 0
+            var extractedBytes = 0L
             stream.use { input ->
-                extractArchiveStream(input, displayName, stagingDir)
+                extractArchiveStream(
+                    rawInput = input,
+                    fileNameHint = displayName,
+                    destDir = stagingDir,
+                    onProgress = { compressedRead, uncompressedWritten, currentEntry, entryCount ->
+                        extractedFiles = entryCount
+                        extractedBytes = uncompressedWritten
+                        onProgress(
+                            ModelImportProgress(
+                                stage = ModelImportStage.TRANSFERRING,
+                                sourceName = displayName,
+                                bytesProcessed = compressedRead,
+                                totalBytes = totalBytes,
+                                secondaryBytes = uncompressedWritten,
+                                currentItemName = currentEntry,
+                                itemsProcessed = entryCount,
+                            ),
+                        )
+                    },
+                )
             }
-            finalizeStagedBundle(stagingDir, baseId)
+            onProgress(
+                ModelImportProgress(
+                    stage = ModelImportStage.VALIDATING,
+                    sourceName = displayName,
+                    bytesProcessed = if (totalBytes > 0L) totalBytes else extractedBytes,
+                    totalBytes = totalBytes,
+                    secondaryBytes = extractedBytes,
+                    currentItemName = "Checking ONNX model files & tokens",
+                    itemsProcessed = extractedFiles,
+                ),
+            )
+            maybeSupplyBundledParakeetTokens(context, stagingDir, baseId)
+            finalizeStagedBundle(
+                stagingDir = stagingDir,
+                baseId = baseId,
+                onFinalizing = {
+                    onProgress(
+                        ModelImportProgress(
+                            stage = ModelImportStage.FINALIZING,
+                            sourceName = displayName,
+                            bytesProcessed = if (totalBytes > 0L) totalBytes else extractedBytes,
+                            totalBytes = totalBytes,
+                            secondaryBytes = extractedBytes,
+                            currentItemName = "Installing into offline storage",
+                            itemsProcessed = extractedFiles,
+                        ),
+                    )
+                },
+            )
         } catch (e: SecurityException) {
             stagingDir.deleteRecursively()
             ImportResult.Error("Rejected archive: ${e.message ?: "unsafe entry path"}")
@@ -121,7 +198,11 @@ class MyboardAsrModelRepository(
         }
     }
 
-    suspend fun importDirectoryFromTreeUri(context: Context, treeUri: Uri): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun importDirectoryFromTreeUri(
+        context: Context,
+        treeUri: Uri,
+        onProgress: (ModelImportProgress) -> Unit = {},
+    ): ImportResult = withContext(Dispatchers.IO) {
         if (!modelsRootDir.exists() && !modelsRootDir.mkdirs()) {
             return@withContext ImportResult.Error("Could not create private ASR models directory.")
         }
@@ -138,81 +219,82 @@ class MyboardAsrModelRepository(
             return@withContext ImportResult.Error("Could not create temporary staging folder.")
         }
 
+        onProgress(
+            ModelImportProgress(
+                stage = ModelImportStage.PREPARING,
+                sourceName = folderName,
+                currentItemName = "Scanning package folder",
+            ),
+        )
+
         try {
-            val copiedCount = copyDocumentTree(
+            val stats = scanDocumentTree(context, treeUri, rootDocId, depth = 0)
+            val totalBytes = stats.totalBytes.takeIf { it > 0L } ?: -1L
+            var copiedBytes = 0L
+            var copiedCount = 0
+            var lastEmitMs = 0L
+
+            copiedCount = copyDocumentTree(
                 context = context,
                 treeUri = treeUri,
                 parentDocId = rootDocId,
                 destDir = stagingDir,
                 depth = 0,
+                onFileProgress = { itemName, deltaBytes, completedFiles, forceEmit ->
+                    copiedBytes += deltaBytes
+                    val now = System.currentTimeMillis()
+                    if (forceEmit || now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                        lastEmitMs = now
+                        onProgress(
+                            ModelImportProgress(
+                                stage = ModelImportStage.TRANSFERRING,
+                                sourceName = folderName,
+                                bytesProcessed = copiedBytes,
+                                totalBytes = totalBytes,
+                                currentItemName = itemName,
+                                itemsProcessed = completedFiles,
+                                totalItems = stats.fileCount,
+                            ),
+                        )
+                    }
+                },
             )
             if (copiedCount == 0) {
                 stagingDir.deleteRecursively()
                 return@withContext ImportResult.Error("Selected folder contains no files.")
             }
+            onProgress(
+                ModelImportProgress(
+                    stage = ModelImportStage.VALIDATING,
+                    sourceName = folderName,
+                    bytesProcessed = if (totalBytes > 0L) totalBytes else copiedBytes,
+                    totalBytes = totalBytes,
+                    currentItemName = "Checking ONNX model files & tokens",
+                    itemsProcessed = copiedCount,
+                    totalItems = stats.fileCount,
+                ),
+            )
             maybeSupplyBundledParakeetTokens(context, stagingDir, baseId)
-            finalizeStagedBundle(stagingDir, baseId)
+            finalizeStagedBundle(
+                stagingDir = stagingDir,
+                baseId = baseId,
+                onFinalizing = {
+                    onProgress(
+                        ModelImportProgress(
+                            stage = ModelImportStage.FINALIZING,
+                            sourceName = folderName,
+                            bytesProcessed = if (totalBytes > 0L) totalBytes else copiedBytes,
+                            totalBytes = totalBytes,
+                            currentItemName = "Installing into offline storage",
+                            itemsProcessed = copiedCount,
+                            totalItems = stats.fileCount,
+                        ),
+                    )
+                },
+            )
         } catch (t: Throwable) {
             stagingDir.deleteRecursively()
             ImportResult.Error("Folder import failed: ${t.message ?: t.javaClass.simpleName}")
-        }
-    }
-
-    /**
-     * Imports a user-selected set of loose model files (e.g., `encoder.int4.onnx`,
-     * `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt` multi-selected directly from
-     * `Download/`) into a new validated bundle folder under `filesDir/myboard/asr-models/`.
-     */
-    suspend fun importFilesFromUris(
-        context: Context,
-        uris: List<Uri>,
-        preferredBundleName: String? = null,
-    ): ImportResult = withContext(Dispatchers.IO) {
-        if (uris.isEmpty()) {
-            return@withContext ImportResult.Error("No files selected.")
-        }
-        if (!modelsRootDir.exists() && !modelsRootDir.mkdirs()) {
-            return@withContext ImportResult.Error("Could not create private ASR models directory.")
-        }
-
-        val stagingDir = File(modelsRootDir, ".import-${System.nanoTime()}.tmp")
-        if (!stagingDir.mkdirs()) {
-            return@withContext ImportResult.Error("Could not create temporary staging folder.")
-        }
-
-        try {
-            val copiedNames = mutableListOf<String>()
-            for (uri in uris) {
-                val rawName = queryDisplayName(context, uri)
-                    ?.substringAfterLast('/')
-                    ?.substringAfterLast('\\')
-                    ?.trim()
-                    .orEmpty()
-                if (rawName.isBlank() || rawName == "." || rawName == "..") continue
-                val normalizedName = normalizeDuplicateDownloadName(rawName)
-                val outFile = safeChildFile(stagingDir, normalizedName)
-                val input = context.contentResolver.openInputStream(uri)
-                    ?: throw IOException("Unable to open selected file '$rawName'.")
-                input.use { src ->
-                    FileOutputStream(outFile).use { dst ->
-                        src.copyTo(dst, bufferSize = 64 * 1024)
-                    }
-                }
-                copiedNames.add(normalizedName.lowercase())
-            }
-
-            if (copiedNames.isEmpty()) {
-                stagingDir.deleteRecursively()
-                return@withContext ImportResult.Error("Could not read any of the selected files.")
-            }
-
-            val inferredId = preferredBundleName?.takeIf { it.isNotBlank() }
-                ?: inferMultiFileBundleName(copiedNames)
-            maybeSupplyBundledParakeetTokens(context, stagingDir, inferredId)
-            finalizeStagedBundle(stagingDir, sanitizeBundleName(inferredId))
-        } catch (t: Throwable) {
-            stagingDir.deleteRecursively()
-            ImportResult.Error("File import failed: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
@@ -234,7 +316,7 @@ class MyboardAsrModelRepository(
             onnxNames.any { it.contains("decoder") } &&
             onnxNames.any { it.contains("joiner") }
         val looksLikeParakeet = bundleIdHint.lowercase().contains("parakeet") ||
-            onnxNames.any { it.contains("int4") || it.contains("parakeet") }
+            onnxNames.any { it.contains("int4") || it.contains("4bit") || it.contains("parakeet") }
         if (!hasTransducerTriplet || !looksLikeParakeet) return
 
         runCatching {
@@ -246,13 +328,18 @@ class MyboardAsrModelRepository(
         }
     }
 
-    private fun finalizeStagedBundle(stagingDir: File, baseId: String): ImportResult {
+    private fun finalizeStagedBundle(
+        stagingDir: File,
+        baseId: String,
+        onFinalizing: () -> Unit = {},
+    ): ImportResult {
         when (val inspection = AsrModelInspector.inspect(stagingDir, displayNameOverride = baseId)) {
             is AsrModelInspector.InspectionResult.Invalid -> {
                 stagingDir.deleteRecursively()
                 return ImportResult.Error(inspection.reason)
             }
             is AsrModelInspector.InspectionResult.Valid -> {
+                onFinalizing()
                 // Flatten nested single-directory archive structure so bundleDir is directly modelsRootDir/<id>
                 val effectiveSource = File(inspection.spec.bundleDir)
                 val targetDir = resolveUniqueTargetDir(baseId)
@@ -275,12 +362,59 @@ class MyboardAsrModelRepository(
         }
     }
 
+    private fun scanDocumentTree(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        depth: Int,
+    ): TreeScanStats {
+        if (depth > MAX_TREE_DEPTH) return TreeScanStats(0, 0L)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        var files = 0
+        var bytes = 0L
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            while (cursor.moveToNext()) {
+                val childDocId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                val childName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                val mimeType = if (mimeIdx >= 0) cursor.getString(mimeIdx) else ""
+                if (childDocId == null || childName == null) continue
+                if (childName.startsWith(".") || childName.contains('/') || childName.contains('\\') || childName == "..") {
+                    continue
+                }
+                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val sub = scanDocumentTree(context, treeUri, childDocId, depth + 1)
+                    files += sub.fileCount
+                    bytes += sub.totalBytes
+                } else {
+                    files++
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val size = cursor.getLong(sizeIdx)
+                        if (size > 0L) bytes += size
+                    }
+                }
+            }
+        }
+        return TreeScanStats(files, bytes)
+    }
+
     private fun copyDocumentTree(
         context: Context,
         treeUri: Uri,
         parentDocId: String,
         destDir: File,
         depth: Int,
+        completedFilesStart: Int = 0,
+        onFileProgress: (itemName: String, deltaBytes: Long, completedFiles: Int, forceEmit: Boolean) -> Unit = { _, _, _, _ -> },
     ): Int {
         if (depth > MAX_TREE_DEPTH) return 0
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
@@ -290,6 +424,7 @@ class MyboardAsrModelRepository(
             DocumentsContract.Document.COLUMN_MIME_TYPE,
         )
         var fileCount = 0
+        val buffer = ByteArray(64 * 1024)
         context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -304,20 +439,35 @@ class MyboardAsrModelRepository(
                 if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
                     val subDir = File(destDir, childName)
                     if (subDir.mkdirs() || subDir.isDirectory) {
-                        fileCount += copyDocumentTree(context, treeUri, childDocId, subDir, depth + 1)
+                        fileCount += copyDocumentTree(
+                            context = context,
+                            treeUri = treeUri,
+                            parentDocId = childDocId,
+                            destDir = subDir,
+                            depth = depth + 1,
+                            completedFilesStart = completedFilesStart + fileCount,
+                            onFileProgress = onFileProgress,
+                        )
                     }
                 } else {
-                    if (fileCount >= MAX_ARCHIVE_ENTRIES) {
+                    if (completedFilesStart + fileCount >= MAX_ARCHIVE_ENTRIES) {
                         throw IOException("Folder exceeds maximum file limit ($MAX_ARCHIVE_ENTRIES).")
                     }
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
                     val outFile = safeChildFile(destDir, childName)
+                    onFileProgress(childName, 0L, completedFilesStart + fileCount, true)
                     context.contentResolver.openInputStream(docUri)?.use { input ->
                         FileOutputStream(outFile).use { output ->
-                            input.copyTo(output, bufferSize = 64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                onFileProgress(childName, read.toLong(), completedFilesStart + fileCount, false)
+                            }
                         }
                     }
                     fileCount++
+                    onFileProgress(childName, 0L, completedFilesStart + fileCount, true)
                 }
             }
         }
@@ -342,13 +492,27 @@ class MyboardAsrModelRepository(
         return candidate
     }
 
-    private fun queryDisplayName(context: Context, uri: Uri): String? {
+    private fun queryUriMetadata(context: Context, uri: Uri): UriMetadata {
         return try {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else -1L
+                    UriMetadata(name, size)
+                } else {
+                    UriMetadata(null, -1L)
+                }
+            } ?: UriMetadata(null, -1L)
         } catch (_: Throwable) {
-            null
+            UriMetadata(null, -1L)
         }
     }
 
@@ -369,6 +533,30 @@ class MyboardAsrModelRepository(
         }
     }
 
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        @Volatile
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val count = super.read(b, off, len)
+            if (count > 0) bytesRead += count
+            return count
+        }
+
+        override fun skip(n: Long): Long {
+            val skipped = super.skip(n)
+            if (skipped > 0) bytesRead += skipped
+            return skipped
+        }
+    }
+
     companion object {
         const val ASR_MODELS_SUBDIR = "myboard/asr-models"
         const val BUNDLED_PARAKEET_TOKENS_ASSET = "myboard/asr/parakeet_v3_tokens.txt"
@@ -376,17 +564,20 @@ class MyboardAsrModelRepository(
         private const val MAX_ARCHIVE_ENTRIES = 512
         private const val MAX_TOTAL_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L
         private const val MAX_TREE_DEPTH = 3
+        private const val PROGRESS_THROTTLE_MS = 80L
 
         /**
          * Extracts a `.tar.bz2`, `.tar.gz`, `.tar`, or `.zip` stream into [destDir] with strict
-         * zip-slip canonical path checking and total-size/entry-count limits.
+         * zip-slip canonical path checking, total-size/entry-count limits, and live progress updates.
          */
         internal fun extractArchiveStream(
             rawInput: InputStream,
             fileNameHint: String,
             destDir: File,
+            onProgress: (compressedRead: Long, uncompressedWritten: Long, currentEntry: String?, fileCount: Int) -> Unit = { _, _, _, _ -> },
         ) {
-            val pushback = PushbackInputStream(BufferedInputStream(rawInput, 64 * 1024), 4)
+            val counting = CountingInputStream(rawInput)
+            val pushback = PushbackInputStream(BufferedInputStream(counting, 64 * 1024), 4)
             val magic = ByteArray(4)
             val read = pushback.read(magic)
             if (read <= 0) throw IOException("Archive is empty.")
@@ -412,7 +603,9 @@ class MyboardAsrModelRepository(
 
             val destCanonicalRoot = destDir.canonicalFile.path + File.separator
             var entries = 0
+            var extractedFiles = 0
             var totalWritten = 0L
+            var lastEmitMs = 0L
             val buffer = ByteArray(64 * 1024)
 
             archiveStream.use { ais ->
@@ -436,10 +629,13 @@ class MyboardAsrModelRepository(
                             throw IOException("Could not create directory ${entry.name}")
                         }
                     } else {
+                        val displayItem = entryName.substringAfterLast('/')
                         val parent = outFile.parentFile
                         if (parent != null && !parent.exists() && !parent.mkdirs()) {
                             throw IOException("Could not create parent directory for ${entry.name}")
                         }
+                        onProgress(counting.bytesRead, totalWritten, displayItem, extractedFiles)
+                        lastEmitMs = System.currentTimeMillis()
                         FileOutputStream(outFile).use { fos ->
                             while (true) {
                                 val count = ais.read(buffer)
@@ -449,8 +645,15 @@ class MyboardAsrModelRepository(
                                     throw IOException("Archive exceeds maximum extracted size limit (2 GB).")
                                 }
                                 fos.write(buffer, 0, count)
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                                    lastEmitMs = now
+                                    onProgress(counting.bytesRead, totalWritten, displayItem, extractedFiles)
+                                }
                             }
                         }
+                        extractedFiles++
+                        onProgress(counting.bytesRead, totalWritten, displayItem, extractedFiles)
                     }
                 }
             }
@@ -483,31 +686,6 @@ class MyboardAsrModelRepository(
                 .trimStart('.')
                 .take(80)
             return cleaned.ifBlank { "asr-model" }
-        }
-
-        /**
-         * Strips Android browser duplicate suffixes like `"tokens (1).txt"` -> `"tokens.txt"` or
-         * `"encoder.int4 (2).onnx"` -> `"encoder.int4.onnx"` so re-downloaded files validate cleanly.
-         */
-        internal fun normalizeDuplicateDownloadName(rawName: String): String {
-            val dupRegex = Regex("^(.+?)\\s*\\(\\d+\\)(\\.[^.]+)$")
-            val match = dupRegex.matchEntire(rawName.trim())
-            return if (match != null) {
-                match.groupValues[1].trimEnd() + match.groupValues[2]
-            } else {
-                rawName.trim()
-            }
-        }
-
-        internal fun inferMultiFileBundleName(lowerFileNames: List<String>): String {
-            return when {
-                lowerFileNames.any { it.contains("encoder") && it.contains("int4") } -> "parakeet-ultra-int4"
-                lowerFileNames.any { it.contains("encoder") } &&
-                    lowerFileNames.any { it.contains("decoder") } &&
-                    lowerFileNames.any { it.contains("joiner") } -> "parakeet-transducer"
-                lowerFileNames.any { it.contains("whisper") } -> "whisper-asr"
-                else -> "asr-bundle"
-            }
         }
     }
 }

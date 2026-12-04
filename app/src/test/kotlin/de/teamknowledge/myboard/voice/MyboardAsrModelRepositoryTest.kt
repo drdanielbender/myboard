@@ -17,8 +17,11 @@
 package de.teamknowledge.myboard.voice
 
 import de.teamknowledge.myboard.asr.AsrModelFamily
+import de.teamknowledge.myboard.ml.ModelImportProgress
+import de.teamknowledge.myboard.ml.ModelImportStage
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.comparables.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
@@ -33,7 +36,7 @@ import java.util.zip.ZipOutputStream
 
 class MyboardAsrModelRepositoryTest {
     @Test
-    fun `extracts tar-bz2 parakeet-ultra-int4 archive and validates bundle`(@TempDir tempDir: File) {
+    fun `extracts tar-bz2 parakeet-ultra-4bit archive, validates bundle, and reports progress`(@TempDir tempDir: File) {
         val archiveBytes = ByteArrayOutputStream().apply {
             BZip2CompressorOutputStream(this).use { bz2 ->
                 TarArchiveOutputStream(bz2).use { tar ->
@@ -43,24 +46,41 @@ class MyboardAsrModelRepositoryTest {
                         tar.write(bytes)
                         tar.closeArchiveEntry()
                     }
-                    add("parakeet-ultra-int4/encoder.int4.onnx", ByteArray(64))
-                    add("parakeet-ultra-int4/encoder.int4.onnx.data", ByteArray(128))
-                    add("parakeet-ultra-int4/decoder.int8.onnx", ByteArray(32))
-                    add("parakeet-ultra-int4/joiner.int8.onnx", ByteArray(32))
-                    add("parakeet-ultra-int4/tokens.txt", "<blk> 0\n".toByteArray())
+                    add("sherpa-onnx-nemo-parakeet-ultra-4bit/encoder.int4.onnx", ByteArray(64))
+                    add("sherpa-onnx-nemo-parakeet-ultra-4bit/encoder.int4.onnx.data", ByteArray(128))
+                    add("sherpa-onnx-nemo-parakeet-ultra-4bit/decoder.int8.onnx", ByteArray(32))
+                    add("sherpa-onnx-nemo-parakeet-ultra-4bit/joiner.int8.onnx", ByteArray(32))
+                    add("sherpa-onnx-nemo-parakeet-ultra-4bit/tokens.txt", "<blk> 0\n".toByteArray())
                 }
             }
         }.toByteArray()
 
-        val dest = File(tempDir, "parakeet-ultra-int4").apply { mkdirs() }
+        val seenEntries = mutableListOf<String>()
+        var lastCompressedRead = 0L
+        var lastUncompressedWritten = 0L
+        var lastFileCount = 0
+
+        val dest = File(tempDir, "sherpa-onnx-nemo-parakeet-ultra-4bit").apply { mkdirs() }
         MyboardAsrModelRepository.extractArchiveStream(
-            ByteArrayInputStream(archiveBytes),
-            "parakeet-ultra-int4.tar.bz2",
-            dest,
+            rawInput = ByteArrayInputStream(archiveBytes),
+            fileNameHint = "sherpa-onnx-nemo-parakeet-ultra-4bit.tar.bz2",
+            destDir = dest,
+            onProgress = { compressedRead, uncompressedWritten, currentEntry, fileCount ->
+                lastCompressedRead = compressedRead
+                lastUncompressedWritten = uncompressedWritten
+                lastFileCount = fileCount
+                if (currentEntry != null) seenEntries.add(currentEntry)
+            },
         )
 
+        lastCompressedRead shouldBeGreaterThan 0L
+        lastUncompressedWritten shouldBe (64L + 128L + 32L + 32L + "<blk> 0\n".length)
+        lastFileCount shouldBe 5
+        seenEntries.contains("encoder.int4.onnx").shouldBeTrue()
+        seenEntries.contains("tokens.txt").shouldBeTrue()
+
         val repo = MyboardAsrModelRepository(tempDir)
-        val model = repo.getModel("parakeet-ultra-int4")!!
+        val model = repo.getModel("sherpa-onnx-nemo-parakeet-ultra-4bit")!!
         model.spec.family shouldBe AsrModelFamily.NEMO_TRANSDUCER
         model.spec.quantizationTag shouldBe "INT4"
         model.spec.hasExternalDataFiles.shouldBeTrue()
@@ -88,18 +108,26 @@ class MyboardAsrModelRepositoryTest {
 
     @Test
     fun `strips common archive extensions cleanly`() {
-        MyboardAsrModelRepository.stripArchiveExtensions("parakeet-ultra-int4.tar.bz2") shouldBe "parakeet-ultra-int4"
+        MyboardAsrModelRepository.stripArchiveExtensions("sherpa-onnx-nemo-parakeet-ultra-4bit.tar.bz2") shouldBe
+            "sherpa-onnx-nemo-parakeet-ultra-4bit"
         MyboardAsrModelRepository.stripArchiveExtensions("whisper-base.tar.gz") shouldBe "whisper-base"
         MyboardAsrModelRepository.stripArchiveExtensions("bundle.zip") shouldBe "bundle"
     }
 
     @Test
-    fun `normalizes duplicate browser download filenames and infers parakeet-ultra-int4 bundle name`() {
-        MyboardAsrModelRepository.normalizeDuplicateDownloadName("tokens (1).txt") shouldBe "tokens.txt"
-        MyboardAsrModelRepository.normalizeDuplicateDownloadName("encoder.int4 (2).onnx") shouldBe "encoder.int4.onnx"
-        MyboardAsrModelRepository.normalizeDuplicateDownloadName("decoder.int8.onnx") shouldBe "decoder.int8.onnx"
-        MyboardAsrModelRepository.inferMultiFileBundleName(
-            listOf("encoder.int4.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
-        ) shouldBe "parakeet-ultra-int4"
+    fun `computes model import progress fraction safely`() {
+        val determinate = ModelImportProgress(
+            stage = ModelImportStage.TRANSFERRING,
+            sourceName = "sherpa-onnx-nemo-parakeet-ultra-4bit.tar.bz2",
+            bytesProcessed = 50L,
+            totalBytes = 100L,
+        )
+        determinate.fraction shouldBe 0.5f
+
+        val overflow = determinate.copy(bytesProcessed = 150L)
+        overflow.fraction shouldBe 1.0f
+
+        val indeterminate = determinate.copy(totalBytes = -1L)
+        indeterminate.fraction shouldBe null
     }
 }

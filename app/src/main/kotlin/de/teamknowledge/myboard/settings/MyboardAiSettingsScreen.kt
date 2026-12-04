@@ -26,15 +26,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -54,18 +52,21 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import de.teamknowledge.myboard.llm.MlServiceStatus
 import de.teamknowledge.myboard.ml.MlResidencyPolicy
+import de.teamknowledge.myboard.ml.ModelImportProgress
+import de.teamknowledge.myboard.ml.ModelImportStage
 import de.teamknowledge.myboard.nlp.MyboardModelRepository
 import dev.patrickgold.florisboard.app.components.FlorisScreenNg
 import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
 import dev.patrickgold.florisboard.app.components.SegmentedListColumn
+import dev.patrickgold.florisboard.app.components.SegmentedListTitle
 import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import dev.patrickgold.jetpref.datastore.ui.DialogSliderPreference
 import dev.patrickgold.jetpref.datastore.ui.ExperimentalJetPrefDatastoreUi
 import dev.patrickgold.jetpref.datastore.ui.Preference
 import dev.patrickgold.jetpref.datastore.ui.SwitchPreference
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import org.florisboard.lib.compose.FlorisErrorCard
 import org.florisboard.lib.compose.FlorisWarningCard
 
 @OptIn(ExperimentalJetPrefDatastoreUi::class)
@@ -94,47 +95,75 @@ fun MyboardAiSettingsScreen() {
     }
 
     var importedModels by remember { mutableStateOf(repository.listModels()) }
-    var importStatusMessage by remember { mutableStateOf<String?>(null) }
-    var importErrorMessage by remember { mutableStateOf<String?>(null) }
-    var isImporting by remember { mutableStateOf(false) }
+    val integrationStateFlow = remember {
+        MutableStateFlow<ModelIntegrationUiState>(ModelIntegrationUiState.Idle)
+    }
+    val integrationState by integrationStateFlow.collectAsState()
+    var newlyIntegratedModelName by remember { mutableStateOf<String?>(null) }
+    val isImporting = integrationState is ModelIntegrationUiState.InProgress
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            isImporting = true
-            importErrorMessage = null
-            importStatusMessage = "Importing GGUF model..."
-            when (val result = repository.importFromUri(context, uri)) {
+            integrationStateFlow.value = ModelIntegrationUiState.InProgress(
+                progress = ModelImportProgress(
+                    stage = ModelImportStage.PREPARING,
+                    sourceName = "GGUF model file",
+                ),
+                transferVerb = "Copying",
+            )
+            val result = repository.importFromUri(context, uri) { progress ->
+                integrationStateFlow.value = ModelIntegrationUiState.InProgress(
+                    progress = progress,
+                    transferVerb = "Copying",
+                )
+            }
+            when (result) {
                 is MyboardModelRepository.ImportResult.Success -> {
                     importedModels = repository.listModels()
                     aiPrefs.activeModelFileName.set(result.model.fileName)
-                    importStatusMessage = "Imported ${result.model.fileName} (${MyboardModelRepository.formatByteSize(result.model.sizeBytes)})."
+                    newlyIntegratedModelName = result.model.fileName
+                    integrationStateFlow.value = buildGgufCompletedState(result.model)
                 }
                 is MyboardModelRepository.ImportResult.Error -> {
-                    importStatusMessage = null
-                    importErrorMessage = result.message
+                    integrationStateFlow.value = ModelIntegrationUiState.Failed(
+                        title = "GGUF model import failed",
+                        message = result.message,
+                    )
                 }
             }
-            isImporting = false
         }
     }
 
     val activeModel = importedModels.firstOrNull { it.fileName == activeModelName }
     val currentResidencyPolicy = MlResidencyPolicy.fromPref(residencyPolicyPref)
+    val llmRuntimeVisualState = when (mlStatus) {
+        MlServiceStatus.CONNECTING, MlServiceStatus.LOADING -> ModelRuntimeVisualState.LOADING
+        MlServiceStatus.READY -> ModelRuntimeVisualState.READY
+        MlServiceStatus.ERROR -> ModelRuntimeVisualState.ERROR
+        MlServiceStatus.DISCONNECTED, MlServiceStatus.IDLE_UNLOADED -> ModelRuntimeVisualState.IDLE
+    }
+
+    val loadModelIntoRuntime: (MyboardModelRepository.ImportedGgufModel) -> Unit = { model ->
+        scope.launch {
+            if (residencyCoordinator.prepareForLlmLoad()) {
+                llmClient.ensureModelLoaded(
+                    modelPath = model.filePath,
+                    nCtx = nCtx,
+                    nThreads = threads,
+                    useMmap = true,
+                )
+            }
+        }
+    }
 
     FlorisScreenNg(
         title = "Word Predictions",
         previewFieldVisible = true,
     ) { contentPadding ->
         ScrollableScreenColumn(contentPadding) {
-            if (importErrorMessage != null) {
-                FlorisErrorCard(
-                    text = importErrorMessage!!,
-                    onClick = { importErrorMessage = null },
-                )
-            }
             if (activeModel != null && activeModel.exceedsBaselineRamWarning) {
                 FlorisWarningCard(
                     text = "Selected GGUF model is ${MyboardModelRepository.formatByteSize(activeModel.sizeBytes)}. " +
@@ -182,21 +211,11 @@ fun MyboardAiSettingsScreen() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
-                        onClick = {
-                            scope.launch {
-                                if (residencyCoordinator.prepareForLlmLoad()) {
-                                    llmClient.ensureModelLoaded(
-                                        modelPath = activeModel.filePath,
-                                        nCtx = nCtx,
-                                        nThreads = threads,
-                                        useMmap = true,
-                                    )
-                                }
-                            }
-                        },
+                        onClick = { loadModelIntoRuntime(activeModel) },
+                        enabled = llmRuntimeVisualState != ModelRuntimeVisualState.LOADING,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Load LLM")
+                        Text(if (llmRuntimeVisualState == ModelRuntimeVisualState.LOADING) "Loading..." else "Load LLM")
                     }
                     OutlinedButton(
                         onClick = { llmClient.unloadModel() },
@@ -207,8 +226,8 @@ fun MyboardAiSettingsScreen() {
                 }
             }
 
-            SegmentedListColumn(title = "Offline GGUF Models") {
-                val totalRows = 4 + importedModels.size
+            SegmentedListColumn(title = "Download & Import GGUF Model") {
+                val totalRows = 4
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(0, totalRows),
                     icon = Icons.Default.Download,
@@ -230,9 +249,12 @@ fun MyboardAiSettingsScreen() {
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(2, totalRows),
                     icon = Icons.Default.FolderOpen,
-                    title = if (isImporting) "Importing GGUF model..." else "Import .gguf model (offline)",
-                    summary = importStatusMessage
-                        ?: "Pick a downloaded .gguf file from device storage. Verified and copied into private storage.",
+                    title = if (isImporting) "Integrating GGUF model..." else "Import .gguf model (offline)",
+                    summary = if (isImporting) {
+                        "Copy & GGUF verification in progress below."
+                    } else {
+                        "Pick a downloaded .gguf file from device storage. Verified and copied into private storage."
+                    },
                     onClick = {
                         if (!isImporting) {
                             openDocumentLauncher.launch(arrayOf("*/*"))
@@ -251,46 +273,74 @@ fun MyboardAiSettingsScreen() {
                         }
                     },
                 )
-                importedModels.forEachIndexed { idx, model ->
-                    val isSelected = model.fileName == activeModelName
-                    Preference(
-                        shapes = ListItemDefaults.segmentedShapes(4 + idx, totalRows),
-                        icon = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                        title = model.fileName,
-                        summary = "${MyboardModelRepository.formatByteSize(model.sizeBytes)} · GGUF v${model.ggufVersion}" +
-                            if (isSelected) " · Active" else "",
-                        onClick = {
-                            scope.launch {
-                                aiPrefs.activeModelFileName.set(model.fileName)
-                                if (aiEnabled && residencyCoordinator.prepareForLlmLoad()) {
-                                    llmClient.triggerLazyWarmup(
-                                        modelPath = model.filePath,
-                                        nCtx = nCtx,
-                                        nThreads = threads,
-                                    )
-                                }
-                            }
-                        },
-                        trailing = {
-                            IconButton(
-                                onClick = {
-                                    scope.launch {
-                                        if (isSelected) {
-                                            aiPrefs.activeModelFileName.set("")
-                                            llmClient.unloadModel()
-                                        }
-                                        repository.deleteModel(model.fileName)
-                                        importedModels = repository.listModels()
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Delete model",
-                                )
-                            }
-                        },
+            }
+
+            ModelIntegrationStatusCard(
+                state = integrationState,
+                runtimeState = llmRuntimeVisualState,
+                canLoadModel = activeModel != null,
+                onLoadNow = {
+                    val target = activeModel ?: return@ModelIntegrationStatusCard
+                    loadModelIntoRuntime(target)
+                },
+                onDismiss = {
+                    integrationStateFlow.value = ModelIntegrationUiState.Idle
+                },
+            )
+
+            SegmentedListTitle(title = "Installed GGUF Models (${importedModels.size})")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (importedModels.isEmpty()) {
+                    EmptyModelsGuideCard(
+                        title = "No offline GGUF model integrated yet",
+                        step1 = "Download a quantized Gemma-3-270M .gguf file above in your browser.",
+                        step2 = "Tap \"Import .gguf model\" to verify and activate it strictly offline.",
                     )
+                } else {
+                    importedModels.forEach { model ->
+                        val isSelected = model.fileName == activeModelName
+                        InstalledModelCard(
+                            title = model.fileName,
+                            subtitle = "Private offline storage · llama.cpp mmap ready",
+                            badges = buildGgufModelBadges(model),
+                            isActive = isSelected,
+                            isNewlyIntegrated = model.fileName == newlyIntegratedModelName,
+                            runtimeState = if (isSelected) llmRuntimeVisualState else ModelRuntimeVisualState.IDLE,
+                            onSelect = {
+                                scope.launch {
+                                    aiPrefs.activeModelFileName.set(model.fileName)
+                                    if (aiEnabled && residencyCoordinator.prepareForLlmLoad()) {
+                                        llmClient.triggerLazyWarmup(
+                                            modelPath = model.filePath,
+                                            nCtx = nCtx,
+                                            nThreads = threads,
+                                        )
+                                    }
+                                }
+                            },
+                            onDelete = {
+                                scope.launch {
+                                    if (isSelected) {
+                                        aiPrefs.activeModelFileName.set("")
+                                        llmClient.unloadModel()
+                                    }
+                                    if (newlyIntegratedModelName == model.fileName) {
+                                        newlyIntegratedModelName = null
+                                        if ((integrationState as? ModelIntegrationUiState.Completed)?.modelId == model.fileName) {
+                                            integrationStateFlow.value = ModelIntegrationUiState.Idle
+                                        }
+                                    }
+                                    repository.deleteModel(model.fileName)
+                                    importedModels = repository.listModels()
+                                }
+                            },
+                        )
+                    }
                 }
             }
 
@@ -375,6 +425,33 @@ private const val GEMMA3_270M_Q4_K_M_URL =
 
 private const val GEMMA3_270M_BASE_QAT_Q4_0_URL =
     "https://huggingface.co/ggml-org/gemma-3-270m-qat-GGUF/resolve/main/gemma-3-270m-qat-Q4_0.gguf?download=true"
+
+private fun buildGgufModelBadges(
+    model: MyboardModelRepository.ImportedGgufModel,
+): List<ModelBadge> = listOf(
+    ModelBadge(
+        label = "GGUF v${model.ggufVersion}",
+        style = ModelBadgeStyle.PRIMARY,
+    ),
+    ModelBadge(
+        label = MyboardModelRepository.formatByteSize(model.sizeBytes),
+        style = ModelBadgeStyle.NEUTRAL,
+    ),
+)
+
+private fun buildGgufCompletedState(
+    model: MyboardModelRepository.ImportedGgufModel,
+): ModelIntegrationUiState.Completed = ModelIntegrationUiState.Completed(
+    modelId = model.fileName,
+    displayName = model.fileName,
+    badges = buildGgufModelBadges(model) + ModelBadge(
+        label = "Offline Verified",
+        style = ModelBadgeStyle.TERTIARY,
+        icon = Icons.Default.VerifiedUser,
+    ),
+    verifiedComponents = listOf("GGUF v${model.ggufVersion} Header", "Private Offline Storage"),
+    summaryLine = "Activated as your default on-device language model. Verified:",
+)
 
 private fun buildStatusSummary(
     status: MlServiceStatus,
