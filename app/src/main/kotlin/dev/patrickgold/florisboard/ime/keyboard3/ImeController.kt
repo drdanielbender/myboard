@@ -18,11 +18,15 @@ import dev.patrickgold.florisboard.ime.text.key.KeyCode
 package dev.patrickgold.florisboard.ime.keyboard3
 
 import android.icu.text.BreakIterator
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.staticCompositionLocalOf
 import de.teamknowledge.myboard.ime.BackspaceContextHelper
+import de.teamknowledge.myboard.ime.BackspaceReconciler
+import de.teamknowledge.myboard.ime.ExpectedSelectionTracker
+import de.teamknowledge.myboard.ime.PendingBackspaceEdit
 import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
 import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
 import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
@@ -56,7 +60,9 @@ import dev.patrickgold.florisboard.lib.FlorisLocale
 import dev.patrickgold.florisboard.lib.devtools.flogDebug
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
@@ -97,7 +103,12 @@ class ImeController(
     private val prefs by FlorisPreferenceStore
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val breakIterators = BreakIterators()
-    private val expectedContentQueue = ExpectedContentQueue()
+    // MYBOARD-TEMP: Track pending vs confirmed selections cleanly and reconcile editor-intercepted
+    // backspaces (e.g. Firefox/Chrome URL bar inline autocomplete).
+    private val expectedSelectionTracker = ExpectedSelectionTracker()
+    private var pendingBackspaceEdit: PendingBackspaceEdit? = null
+    private var pendingBackspaceSyncJob: Job? = null
+    private var backspaceSyncGeneration: Long = 0L
     private var emitInterceptor = AtomicReference<EmitInterceptor?>(null)
     // MYBOARD-TEMP: Bridge to NlpManager/Myboard suggestion & auto-commit hooks.
     var myboardSuggestionBridge: MyboardSuggestionBridge? = null
@@ -115,9 +126,10 @@ class ImeController(
                 textToInsert = text,
             ) ?: return@updateStateBlocking
             myboardSuggestionBridge?.clearPendingRevert()
+            cancelPendingBackspaceSync()
             state.editor.replaceBeforeCursor(0, plan.textToInsert)
             resetContent(plan.newSelection, plan.newSurroundingText)
-            expectedContentQueue.push(state.content)
+            expectedSelectionTracker.push(state.content.selection)
             reevaluateInputShiftState()
             committed = true
         }
@@ -134,9 +146,10 @@ class ImeController(
                 charsToDelete = charsToDelete,
                 textToInsert = "",
             ) ?: return@updateStateBlocking
+            cancelPendingBackspaceSync()
             state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, "")
             resetContent(plan.newSelection, plan.newSurroundingText)
-            expectedContentQueue.push(state.content)
+            expectedSelectionTracker.push(state.content.selection)
             reevaluateInputShiftState()
             undone = true
         }
@@ -248,6 +261,66 @@ class ImeController(
         private val isPrivateSession: Boolean
             get() = MyboardPrivacyGate.isPrivateOrSensitive(state)
 
+        // MYBOARD-TEMP: Invalidate any pending deferred backspace reconciliation.
+        internal fun cancelPendingBackspaceSync() {
+            backspaceSyncGeneration++
+            pendingBackspaceEdit = null
+            pendingBackspaceSyncJob?.cancel()
+            pendingBackspaceSyncJob = null
+        }
+
+        // MYBOARD-TEMP: Reconcile state.content against live InputConnection when an editor
+        // intercepts deleteSurroundingText (e.g. Firefox/Chrome URL bar inline autocomplete).
+        private fun reconcileWithEditor(preBackspaceContent: K3Content?): Boolean {
+            if (state.editor === ImeEditor.Disconnected || state.editor.info.isRawInputEditor) {
+                return false
+            }
+            val refreshBefore = if (isPrivateSession) 50 else MyboardTextContext.CONTEXT_CHARS_BEFORE
+            val refreshAfter = if (isPrivateSession) 10 else MyboardTextContext.CONTEXT_CHARS_AFTER
+            val snapshot = state.editor.getSurroundingTextSnapshot(refreshBefore, refreshAfter)
+                ?: return false
+            val reconciled = BackspaceReconciler.reconcile(
+                currentContent = state.content,
+                preBackspaceContent = preBackspaceContent,
+                snapshot = snapshot,
+            )
+            if (reconciled != null) {
+                resetContent(reconciled.selection, reconciled.surroundingText)
+                expectedSelectionTracker.confirm(reconciled.selection)
+                return true
+            }
+            expectedSelectionTracker.confirm(state.content.selection)
+            return false
+        }
+
+        // MYBOARD-TEMP: Schedule deferred verification of an unconfirmed optimistic backspace.
+        private fun schedulePendingBackspaceSync(preContent: K3Content) {
+            val gen = ++backspaceSyncGeneration
+            pendingBackspaceEdit = PendingBackspaceEdit(
+                generation = gen,
+                preContent = preContent,
+                timestampMs = SystemClock.uptimeMillis(),
+            )
+            pendingBackspaceSyncJob?.cancel()
+            pendingBackspaceSyncJob = scope.launch {
+                delay(BackspaceReconciler.DEFERRED_RECONCILE_DELAY_MS)
+                updateState {
+                    val active = pendingBackspaceEdit
+                    if (active == null || active.generation != gen) return@updateState
+                    if (!expectedSelectionTracker.hasPendingEdits()) {
+                        pendingBackspaceEdit = null
+                        pendingBackspaceSyncJob = null
+                        return@updateState
+                    }
+                    pendingBackspaceEdit = null
+                    pendingBackspaceSyncJob = null
+                    if (reconcileWithEditor(active.preContent)) {
+                        myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
+                    }
+                }
+            }
+        }
+
         fun handleStartInputView(
             ic: WeakReference<InputConnection>,
             info: FlorisEditorInfo,
@@ -353,8 +426,15 @@ class ImeController(
                     )
                     .withIncognitoMode(isIncognitoMode)
             )
-            resetContent(initialSelection, initialSurrounding)
-            expectedContentQueue.clear()
+            // MYBOARD-TEMP: Sanitize initial selection vs surrounding text so selection.min >= textBefore.length.
+            val initialState = BackspaceReconciler.sanitizeEditorState(
+                selection = initialSelection,
+                surroundingText = initialSurrounding,
+                requestedBeforeChars = initialBeforeChars,
+            )
+            resetContent(initialState.selection, initialState.surroundingText)
+            cancelPendingBackspaceSync()
+            expectedSelectionTracker.clear()
             // MYBOARD-TEMP: Reset auto-commit state and trigger initial suggestions (or flush on private field).
             myboardSuggestionBridge?.resetAutoCommitSession()
             if (MyboardPrivacyGate.isPasswordField(keyVariation, info.inputAttributes.variation)) {
@@ -368,16 +448,26 @@ class ImeController(
         }
 
         fun handleUpdateSelection(newSelection: K3TextRange) {
-            val content = expectedContentQueue.popUntilOrNull { it.selection == newSelection }
-            if (content != null) {
+            // MYBOARD-TEMP: Ignore CursorAnchorInfo updates with no selection (-1, -1).
+            if (!BackspaceReconciler.isValidSelection(newSelection)) {
+                return
+            }
+            if (expectedSelectionTracker.consumeIfExpected(newSelection)) {
+                if (!expectedSelectionTracker.hasPendingEdits()) {
+                    cancelPendingBackspaceSync()
+                }
                 flogDebug { "DEDUPLICATED!!1" }
                 return
             }
-            // MYBOARD-TEMP: Fetch up to 384 chars preceding and 64 chars following context when non-private and refresh suggestions.
+            cancelPendingBackspaceSync()
+            // MYBOARD-TEMP: Fetch up to 384 chars preceding and 64 chars following context atomically
+            // (API 31+) so a stale async selection is never paired with newer surrounding text.
             val beforeChars = if (isPrivateSession) 50 else MyboardTextContext.CONTEXT_CHARS_BEFORE
             val afterChars = if (isPrivateSession) 10 else MyboardTextContext.CONTEXT_CHARS_AFTER
-            resetContent(newSelection, state.editor.getSurroundingText(beforeChars, afterChars))
-            expectedContentQueue.push(state.content)
+            val snapshot = state.editor.getSurroundingTextSnapshot(beforeChars, afterChars)
+            val resolved = BackspaceReconciler.resolveSelectionUpdate(newSelection, snapshot)
+            resetContent(resolved.selection, resolved.surroundingText)
+            expectedSelectionTracker.confirm(resolved.selection)
             myboardSuggestionBridge?.clearPendingRevert()
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
         }
@@ -401,9 +491,10 @@ class ImeController(
                 charsToDelete = decision.originalWord.length,
                 textToInsert = decision.committedWord + trailingSeparator,
             ) ?: return false
+            cancelPendingBackspaceSync()
             state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, plan.textToInsert)
             resetContent(plan.newSelection, plan.newSurroundingText)
-            expectedContentQueue.push(state.content)
+            expectedSelectionTracker.push(state.content.selection)
             myboardSuggestionBridge?.recordAutoCommit(
                 originalWord = decision.originalWord,
                 committedWord = decision.committedWord,
@@ -425,11 +516,12 @@ class ImeController(
                 return
             }
             myboardSuggestionBridge?.clearPendingRevert()
+            cancelPendingBackspaceSync()
             // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
             state.editor.withPreviousContent(state.content) {
                 super.emitText(value)
             }
-            expectedContentQueue.push(state.content)
+            expectedSelectionTracker.push(state.content.selection)
             reevaluateInputShiftState()
             // MYBOARD-TEMP: Trigger hybrid suggestions after text emission.
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
@@ -563,26 +655,47 @@ class ImeController(
                         textToInsert = revert.restoreText,
                     )
                     if (plan != null) {
+                        cancelPendingBackspaceSync()
                         state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, plan.textToInsert)
                         resetContent(plan.newSelection, plan.newSurroundingText)
-                        expectedContentQueue.push(state.content)
+                        expectedSelectionTracker.push(state.content.selection)
                         revert.revertedCandidate?.let { myboardSuggestionBridge?.notifyCandidateReverted(it) }
                         myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
                         return
                     }
                 }
             }
+            // MYBOARD-TEMP: Reconcile before backspace when k3lp thinks textBefore is empty or a
+            // previous backspace was not confirmed by the editor (e.g. Firefox URL bar autocomplete).
+            val previousPending = pendingBackspaceEdit
+            if (!state.editor.info.isRawInputEditor &&
+                BackspaceReconciler.shouldReconcileBeforeBackspace(
+                    currentContent = state.content,
+                    pendingBackspace = previousPending,
+                    hasPendingEdits = expectedSelectionTracker.hasPendingEdits(),
+                    nowMs = SystemClock.uptimeMillis(),
+                )
+            ) {
+                reconcileWithEditor(previousPending?.preContent)
+            }
+            cancelPendingBackspaceSync()
             // MYBOARD-TEMP: Refresh surrounding text if running low while offset > 0 so backspace
             // never stalls after exhausting the initial 20/50-char textBefore buffer.
             if (BackspaceContextHelper.needsContextRefresh(state.content)) {
                 val refreshBefore = if (isPrivateSession) 50 else MyboardTextContext.CONTEXT_CHARS_BEFORE
                 val refreshAfter = if (isPrivateSession) 10 else MyboardTextContext.CONTEXT_CHARS_AFTER
-                val refreshed = BackspaceContextHelper.sanitizeRefreshedSurrounding(
-                    selection = state.content.selection,
-                    surrounding = state.editor.getSurroundingText(refreshBefore, refreshAfter),
-                )
-                if (refreshed.textBefore.length > state.content.surroundingText.textBefore.length) {
-                    resetContent(state.content.selection, refreshed)
+                val snapshot = state.editor.getSurroundingTextSnapshot(refreshBefore, refreshAfter)
+                if (snapshot != null) {
+                    val resolved = BackspaceReconciler.resolveSelectionUpdate(
+                        reportedSelection = state.content.selection,
+                        snapshot = snapshot,
+                    )
+                    if (resolved.selection != state.content.selection ||
+                        resolved.surroundingText.textBefore.length > state.content.surroundingText.textBefore.length
+                    ) {
+                        resetContent(resolved.selection, resolved.surroundingText)
+                        expectedSelectionTracker.confirm(resolved.selection)
+                    }
                 }
             }
             if (state.content.selection.isCollapsed() &&
@@ -593,11 +706,17 @@ class ImeController(
                 myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
                 return
             }
+            val preContent = state.content
             // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
-            state.editor.withPreviousContent(state.content) {
+            state.editor.withPreviousContent(preContent) {
                 super.emitBackspace()
             }
-            expectedContentQueue.push(state.content)
+            if (state.content != preContent) {
+                expectedSelectionTracker.push(state.content.selection)
+                if (!state.editor.info.isRawInputEditor) {
+                    schedulePendingBackspaceSync(preContent)
+                }
+            }
             // MYBOARD-TEMP: Trigger hybrid suggestions after backspace.
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
         }
@@ -639,6 +758,7 @@ class ImeController(
         }
 
         fun emitForwardDelete() {
+            cancelPendingBackspaceSync()
             // TODO request additional text if too low on context length
             if (state.content.selection.isNotCollapsed()) {
                 emitBackspace()
@@ -700,13 +820,14 @@ class ImeController(
             // MYBOARD-TEMP: Commit candidate completion (replacing active word around cursor or inserting next word).
             val plan = MyboardTextContext.planCompletion(state.content, text) ?: return false
             myboardSuggestionBridge?.clearPendingRevert()
+            cancelPendingBackspaceSync()
             state.editor.replaceAroundCursor(
                 charsBefore = plan.charsToDeleteBeforeCursor,
                 charsAfter = plan.charsToDeleteAfterCursor,
                 replacement = plan.textToInsert,
             )
             resetContent(plan.newSelection, plan.newSurroundingText)
-            expectedContentQueue.push(state.content)
+            expectedSelectionTracker.push(state.content.selection)
             myboardSuggestionBridge?.notifyCandidateAccepted(candidate)
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
             return true
@@ -794,7 +915,8 @@ class ImeController(
         fun handleFinishInputView() {
             resetContent()
             state = state.copy(editor = ImeEditor.Disconnected)
-            expectedContentQueue.clear()
+            cancelPendingBackspaceSync()
+            expectedSelectionTracker.clear()
             // MYBOARD-TEMP: Clear suggestions, auto-commit session, stop active voice, and arm `:ml` idle timer.
             myboardVoiceBridge?.onFinishInputView()
             myboardSuggestionBridge?.resetAutoCommitSession()
@@ -849,27 +971,6 @@ enum class OperationScope {
 
 fun interface EmitInterceptor {
     fun onEmit(value: K3StringOrDescriptor)
-}
-
-private class ExpectedContentQueue {
-    private val list = mutableListOf<K3Content>()
-
-    fun popUntilOrNull(predicate: (K3Content) -> Boolean): K3Content? {
-        while (list.isNotEmpty()) {
-            val item = list[0]
-            if (predicate(item)) return item
-            list.removeAt(0)
-        }
-        return null
-    }
-
-    fun push(item: K3Content) {
-        list.add(item)
-    }
-
-    fun clear() {
-        list.clear()
-    }
 }
 
 fun K3Content.cursorCapsMode(inputAttributes: InputAttributes): InputAttributes.CapsMode {

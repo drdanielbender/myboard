@@ -19,12 +19,14 @@ package dev.patrickgold.florisboard.ime.keyboard3
 import android.content.ClipDescription
 import android.content.ContentUris
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import de.teamknowledge.myboard.ime.EditorTextSnapshot
 import de.teamknowledge.myboard.ime.MinimalTextEdit
 import de.teamknowledge.myboard.ime.MinimalTextEditPlanner
 import dev.patrickgold.florisboard.FlorisApplication
@@ -79,6 +81,70 @@ open class ImeEditor(
             textBefore = textBeforeCursor.toString(),
             textSelected = textSelected.toString(),
             textAfter = textAfterCursor.toString(),
+        )
+    }
+
+    // MYBOARD-TEMP: Snapshot live surrounding text + exact selection (API 31+) to detect and
+    // reconcile backspace desyncs on inline-autocomplete editors (e.g. Firefox URL bar).
+    fun getSurroundingTextSnapshot(charsBefore: Int, charsAfter: Int): EditorTextSnapshot? {
+        val ic = ic.get() ?: return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val st = try {
+                ic.getSurroundingText(charsBefore, charsAfter, 0)
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (st != null) {
+                val text = st.text
+                val minSel = minOf(st.selectionStart, st.selectionEnd).coerceIn(0, text.length)
+                val maxSel = maxOf(st.selectionStart, st.selectionEnd).coerceIn(0, text.length)
+                val surrounding = K3SurroundingText(
+                    textBefore = text.subSequence(0, minSel).toString(),
+                    textSelected = text.subSequence(minSel, maxSel).toString(),
+                    textAfter = text.subSequence(maxSel, text.length).toString(),
+                )
+                val selection = if (
+                    st.offset >= 0 &&
+                    st.selectionStart in 0..text.length &&
+                    st.selectionEnd in 0..text.length
+                ) {
+                    K3TextRange(
+                        start = st.offset + st.selectionStart,
+                        end = st.offset + st.selectionEnd,
+                    )
+                } else {
+                    null
+                }
+                return EditorTextSnapshot(
+                    surroundingText = surrounding,
+                    selection = selection,
+                    requestedBeforeChars = charsBefore,
+                )
+            }
+        }
+        val textBeforeCursor = try {
+            ic.getTextBeforeCursor(charsBefore, 0)
+        } catch (_: RuntimeException) {
+            null
+        } ?: return null
+        val textAfterCursor = try {
+            ic.getTextAfterCursor(charsAfter, 0)
+        } catch (_: RuntimeException) {
+            null
+        } ?: return null
+        val textSelected = try {
+            ic.getSelectedText(0)
+        } catch (_: RuntimeException) {
+            null
+        } ?: ""
+        return EditorTextSnapshot(
+            surroundingText = K3SurroundingText(
+                textBefore = textBeforeCursor.toString(),
+                textSelected = textSelected.toString(),
+                textAfter = textAfterCursor.toString(),
+            ),
+            selection = null,
+            requestedBeforeChars = charsBefore,
         )
     }
 
