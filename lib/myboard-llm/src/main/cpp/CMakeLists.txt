@@ -6,6 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# Hide non-JNI symbols and allow linker GC across llama.cpp/ggml static libraries.
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+add_compile_options(-ffunction-sections -fdata-sections)
+
 # Build static llama + ggml libraries into a single libmyboard_llm.so
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
@@ -60,4 +66,9 @@ target_compile_options(myboard_llm PRIVATE
     -Wall
     -Wextra
     -Wno-unused-parameter
+)
+
+target_link_options(myboard_llm PRIVATE
+    -Wl,--gc-sections
+    -Wl,--exclude-libs,ALL
 )

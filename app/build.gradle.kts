@@ -80,6 +80,17 @@ configure<ApplicationExtension> {
                 assets.directories += "src/main/assets"
             }
         }
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Compress native ML/IME .so libraries inside the APK to reduce APK transfer size.
+            useLegacyPackaging = true
+        }
     }
 
     bundle {
@@ -126,6 +137,15 @@ configure<ApplicationExtension> {
 
             applicationIdSuffix = ".bench"
             versionNameSuffix = "-bench+${getGitCommitHash(short = true).get()}"
+
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }
+
+        create("localRelease") {
+            initWith(getByName("release"))
+
+            versionNameSuffix = "-local+${getGitCommitHash(short = true).get()}"
 
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release")

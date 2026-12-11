@@ -34,12 +34,13 @@ configure<LibraryExtension> {
 
     defaultConfig {
         minSdk = providers.gradleProperty("projectMinSdk").get().toInt()
+        consumerProguardFiles("consumer-rules.pro")
 
         externalNativeBuild {
             cmake {
                 targets("myboard_llm")
                 arguments(
-                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_STL=c++_static",
                     "-DANDROID_PLATFORM=android-$minSdk",
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DBUILD_SHARED_LIBS=OFF",

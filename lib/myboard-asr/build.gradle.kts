@@ -34,6 +34,7 @@ configure<LibraryExtension> {
 
     defaultConfig {
         minSdk = providers.gradleProperty("projectMinSdk").get().toInt()
+        consumerProguardFiles("consumer-rules.pro")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
