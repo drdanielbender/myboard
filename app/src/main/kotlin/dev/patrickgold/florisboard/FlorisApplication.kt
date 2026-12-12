@@ -137,6 +137,9 @@ class FlorisApplication : Application() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (isIsolatedMlProcess() || !::themeController.isInitialized) {
+            return
+        }
         themeController.activeSystemThemeMode.value = newConfig.determineSystemThemeMode()
     }
 
