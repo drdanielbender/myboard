@@ -637,4 +637,86 @@ class MyboardVoiceControllerTest {
 
         controller.cancelDictation()
     }
+
+    @Test
+    fun `stale async stop from previous session never stops microphone of newly started session`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val asr = FakeAsrBackend()
+        val audio = FakeAudioSource()
+        val editor = FakeEditor()
+        val controller = MyboardVoiceController(
+            asrBackend = asr,
+            audioSource = audio,
+            residencyCoordinator = MyboardMlResidencyCoordinator(
+                FakeLlm(),
+                asr,
+                12L * 1024 * 1024 * 1024,
+                { MlResidencyPolicy.AUTO },
+            ),
+            configProvider = {
+                MyboardVoiceRuntimeConfig(enabled = true, activeBundle = testBundle, autoStopSilenceSeconds = 0)
+            },
+            hasMicPermission = { true },
+            requestMicPermission = {},
+            openVoiceSettings = {},
+            dispatcher = dispatcher,
+        )
+        controller.attachEditorBridge(editor)
+
+        // Session 1 starts and requests Stop, queueing async stopAudioJob on dispatcher (not run yet!).
+        controller.toggleDictation(isPasswordField = false, isIncognitoMode = false)
+        testScheduler.runCurrent()
+        audio.emitChunk(ShortArray(512) { 2000 })
+        controller.stopDictation()
+
+        // Suppose :ml notifies session 1 finished before session 1's async stop coroutine runs,
+        // and user immediately taps Mic for Session 2!
+        asr.listener!!.onSessionFinished()
+        controller.toggleDictation(isPasswordField = false, isIncognitoMode = false)
+        testScheduler.runCurrent()
+
+        // Session 2's microphone MUST remain recording and deliver audio to :ml!
+        audio.isRecording.shouldBeTrue()
+        val receivedBefore = asr.receivedChunks.size
+        audio.emitChunk(ShortArray(512) { 1500 })
+        asr.receivedChunks.size shouldBe receivedBefore + 1
+
+        controller.cancelDictation()
+    }
+
+    @Test
+    fun `quiet low-gain microphone speech is not misclassified as No speech detected`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val asr = FakeAsrBackend()
+        val audio = FakeAudioSource()
+        val controller = MyboardVoiceController(
+            asrBackend = asr,
+            audioSource = audio,
+            residencyCoordinator = MyboardMlResidencyCoordinator(
+                FakeLlm(),
+                asr,
+                12L * 1024 * 1024 * 1024,
+                { MlResidencyPolicy.AUTO },
+            ),
+            configProvider = {
+                MyboardVoiceRuntimeConfig(enabled = true, activeBundle = testBundle, autoStopSilenceSeconds = 0)
+            },
+            hasMicPermission = { true },
+            requestMicPermission = {},
+            openVoiceSettings = {},
+            dispatcher = dispatcher,
+        )
+        controller.attachEditorBridge(FakeEditor())
+
+        // Quiet speech (~0.006 RMS = amplitude ~200 on 16-bit PCM) with 0 utterances emitted
+        // should report "Could not transcribe speech" (not "No speech detected").
+        controller.toggleDictation(isPasswordField = false, isIncognitoMode = false)
+        testScheduler.runCurrent()
+        audio.emitChunk(ShortArray(512) { 200 })
+        controller.stopDictation()
+        testScheduler.runCurrent()
+        asr.listener!!.onSessionFinished()
+        controller.uiState.value.shouldBeInstanceOf<VoiceUiState.Error>().message shouldBe
+            "Could not transcribe speech"
+    }
 }

@@ -117,7 +117,10 @@ class NlpManager(context: Context) {
     )
     val myboardVoiceController: MyboardVoiceController = MyboardVoiceController(
         asrBackend = myboardAsrClient,
-        audioSource = MyboardAudioRecorder(myboardDiagnosticLog),
+        audioSource = MyboardAudioRecorder(
+            context = appContext,
+            diagnosticSink = myboardDiagnosticLog,
+        ),
         residencyCoordinator = myboardMlResidencyCoordinator,
         configProvider = ::snapshotMyboardVoiceConfig,
         hasMicPermission = { MyboardMicPermissionActivity.hasMicPermission(appContext) },

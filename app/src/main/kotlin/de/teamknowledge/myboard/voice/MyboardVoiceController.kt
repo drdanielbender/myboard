@@ -133,7 +133,9 @@ class MyboardVoiceController(
 
     private val scope = CoroutineScope(dispatcher + SupervisorJob())
     private val audioLock = Any()
+    private val recorderLock = Any()
     private val sessionGen = AtomicLong(0L)
+    private var recorderOwnerSessionId: Long = 0L
 
     private val preLoadQueue = ArrayDeque<ShortArray>()
     private var preLoadQueuedSamples = 0
@@ -216,6 +218,7 @@ class MyboardVoiceController(
     private var pendingStartAfterPermission: Boolean = false
 
     private var loadAndStartJob: Job? = null
+    private var stopAudioJob: Job? = null
     private var autoStopJob: Job? = null
     private var finishTimeoutJob: Job? = null
     private var transientNoticeJob: Job? = null
@@ -415,17 +418,27 @@ class MyboardVoiceController(
         )
 
         asrBackend.cancelIdleUnload()
+        stopAudioJob?.cancel()
 
         // 1. Start microphone capture IMMEDIATELY (zero wait while sherpa-onnx loads in parallel).
-        val micStarted = audioSource.start(
-            onChunk = { chunk -> onAudioChunkCaptured(sid, chunk) },
-            onError = { err ->
-                if (activeSessionId == sid) {
-                    diag(DiagnosticLevel.ERROR, "session=$sid mic error: $err")
-                    abortSessionWithError(err)
+        //    Serialized via recorderLock so a prior session's async stop can never collide with or
+        //    kill this newly started capture.
+        val micStarted = synchronized(recorderLock) {
+            recorderOwnerSessionId = sid
+            audioSource.start(
+                onChunk = { chunk -> onAudioChunkCaptured(sid, chunk) },
+                onError = { err ->
+                    if (activeSessionId == sid) {
+                        diag(DiagnosticLevel.ERROR, "session=$sid mic error: $err")
+                        abortSessionWithError(err)
+                    }
+                },
+            ).also { started ->
+                if (!started) {
+                    recorderOwnerSessionId = 0L
                 }
-            },
-        )
+            }
+        }
         if (!micStarted) {
             synchronized(audioLock) {
                 activeSessionId = 0L
@@ -520,7 +533,10 @@ class MyboardVoiceController(
             }
 
             if (shouldFinishImmediately) {
-                triggerBackendFinish(sid)
+                stopRecorderForSession(sid)
+                if (activeSessionId == sid) {
+                    triggerBackendFinish(sid)
+                }
             } else {
                 startSilenceAutoStopWatchdog(sid, config.autoStopSilenceSeconds)
             }
@@ -555,8 +571,10 @@ class MyboardVoiceController(
         }
 
         // Stop AudioRecord off the main UI thread so tapping Stop reacts instantaneously.
-        scope.launch {
-            audioSource.stop()
+        // Guarded by recorderOwnerSessionId so a delayed stop from an earlier session can never
+        // stop a newer session's microphone.
+        stopAudioJob = scope.launch {
+            stopRecorderForSession(sid)
             if (readyNow && activeSessionId == sid) {
                 triggerBackendFinish(sid)
             }
@@ -573,7 +591,8 @@ class MyboardVoiceController(
         autoStopJob?.cancel()
         finishTimeoutJob?.cancel()
         loadAndStartJob?.cancel()
-        audioSource.stop()
+        stopAudioJob?.cancel()
+        stopRecorderUnconditionally()
 
         synchronized(audioLock) {
             activeSessionId = 0L
@@ -800,6 +819,7 @@ class MyboardVoiceController(
         }
         autoStopJob?.cancel()
         finishTimeoutJob?.cancel()
+        stopRecorderForSession(sid)
         vadSpeechDetected = false
         synchronized(undoLock) {
             undoStack.clear()
@@ -863,7 +883,8 @@ class MyboardVoiceController(
         autoStopJob?.cancel()
         finishTimeoutJob?.cancel()
         loadAndStartJob?.cancel()
-        audioSource.stop()
+        stopAudioJob?.cancel()
+        stopRecorderUnconditionally()
         synchronized(audioLock) {
             activeSessionId = 0L
             sessionReadyInMl = false
@@ -896,6 +917,22 @@ class MyboardVoiceController(
         val current = _uiState.value as? VoiceUiState.Active ?: return
         if (current.canUndo != canUndo) {
             _uiState.value = current.copy(canUndo = canUndo)
+        }
+    }
+
+    private fun stopRecorderForSession(sid: Long) {
+        synchronized(recorderLock) {
+            if (recorderOwnerSessionId == sid) {
+                recorderOwnerSessionId = 0L
+                audioSource.stop()
+            }
+        }
+    }
+
+    private fun stopRecorderUnconditionally() {
+        synchronized(recorderLock) {
+            recorderOwnerSessionId = 0L
+            audioSource.stop()
         }
     }
 
@@ -964,7 +1001,8 @@ class MyboardVoiceController(
         private const val MAX_PRELOAD_SAMPLES = MyboardAsrEngine.SAMPLE_RATE * 30
         /** Max 30 s retained in-memory ring when a Feature 3 listener is attached. */
         private const val MAX_FEATURE3_RING_SAMPLES = MyboardAsrEngine.SAMPLE_RATE * 30
-        private const val SPEECH_RMS_ACTIVITY_THRESHOLD = 0.015f
+        /** Quiet-mic-safe RMS threshold (4x above ~0.0003 room noise; covers ~0.002+ ultra-quiet mics). */
+        private const val SPEECH_RMS_ACTIVITY_THRESHOLD = 0.0012f
         private const val TRANSIENT_NOTICE_MS = 3_000L
         private const val ERROR_NOTICE_MS = 6_000L
         /** Safety failsafe only; normal finish closes immediately via onSessionFinished(). */

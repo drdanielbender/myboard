@@ -76,6 +76,7 @@ class MyboardAsrEngine(
     private var sessionEmptyDecodes: Int = 0
     private var loggedDroppedInactiveChunk: Boolean = false
     private val recentAudio = SessionAudioHistory(MAX_HISTORY_SAMPLES)
+    private val vadInputGain = VadInputGain()
 
     @Volatile
     var isLoaded: Boolean = false
@@ -197,6 +198,7 @@ class MyboardAsrEngine(
         sessionEmptyDecodes = 0
         loggedDroppedInactiveChunk = false
         recentAudio.clear()
+        vadInputGain.reset()
 
         val online = onlineRecognizer
         if (online != null) {
@@ -291,7 +293,8 @@ class MyboardAsrEngine(
             diag(
                 summaryLevel,
                 "finish durMs=$durMs samples=$sessionSamplesAccepted peak=${formatFloat(sessionAudioPeak)} " +
-                    "rms=${formatFloat(sessionRms)} vadSegs=$sessionVadSegments speechOnsets=$sessionSpeechOnsets " +
+                    "rms=${formatFloat(sessionRms)} vadGain=${formatFloat(vadInputGain.currentGain)} " +
+                    "vadSegs=$sessionVadSegments speechOnsets=$sessionSpeechOnsets " +
                     "emitted=$sessionEmittedUtterances emptyDecodes=$sessionEmptyDecodes",
             )
         } catch (t: Throwable) {
@@ -322,6 +325,7 @@ class MyboardAsrEngine(
         onlineUtteranceStartSample = 0L
         lastDecodedEndSample = 0L
         recentAudio.clear()
+        vadInputGain.reset()
         runCatching { vad?.clear() }
         runCatching { vad?.reset() }
         runCatching { onlineStream?.release() }
@@ -334,16 +338,21 @@ class MyboardAsrEngine(
         floats: FloatArray,
         listener: Listener,
     ) {
-        activeVad.acceptWaveform(floats)
-        val speaking = activeVad.isSpeechDetected()
-        if (speaking != lastSpeechDetected) {
-            lastSpeechDetected = speaking
-            if (speaking) {
-                sessionSpeechOnsets++
+        val vadFloats = vadInputGain.conditionForVad(floats)
+        try {
+            activeVad.acceptWaveform(vadFloats)
+            val speaking = activeVad.isSpeechDetected()
+            if (speaking != lastSpeechDetected) {
+                lastSpeechDetected = speaking
+                if (speaking) {
+                    sessionSpeechOnsets++
+                }
+                listener.onSpeechStateChanged(speaking)
             }
-            listener.onSpeechStateChanged(speaking)
+            drainVadSegments(activeVad, offline, listener)
+        } finally {
+            vadFloats.fill(0f)
         }
-        drainVadSegments(activeVad, offline, listener)
     }
 
     private fun drainVadSegments(
@@ -358,11 +367,19 @@ class MyboardAsrEngine(
             if (segmentSamples.isEmpty()) continue
             sessionVadSegments++
             val rawStart = segment.start
-            val rawEnd = rawStart + segmentSamples.size.toLong()
-            val expandedStart = maxOf(0L, lastDecodedEndSample, rawStart - PRE_ROLL_SAMPLES)
-            val expandedEnd = maxOf(rawEnd, minOf(recentAudio.totalSamples, rawEnd + POST_ROLL_SAMPLES))
-            val historySlice = recentAudio.slice(expandedStart, expandedEnd)
-            val effectiveSamples = if (historySlice.size >= segmentSamples.size) historySlice else segmentSamples
+            val range = computeExpandedSegmentRange(
+                rawStart = rawStart,
+                rawLength = segmentSamples.size,
+                lastDecodedEndSample = lastDecodedEndSample,
+                totalHistorySamples = recentAudio.totalSamples,
+            )
+            val historySlice = if (range != null) {
+                recentAudio.slice(range.expandedStart, range.expandedEnd)
+            } else {
+                FloatArray(0)
+            }
+            val useHistory = range != null && historySlice.size >= segmentSamples.size
+            val effectiveSamples = if (useHistory) historySlice else segmentSamples
             val rawPeak = maxAbs(effectiveSamples)
             val rawRms = computeRms(effectiveSamples)
             val prepared = prepareOfflineSamples(
@@ -370,15 +387,31 @@ class MyboardAsrEngine(
                 leadingPadSamples = LEADING_SILENCE_PAD_SAMPLES,
                 trailingPadSamples = TRAILING_SILENCE_PAD_SAMPLES,
             )
-            val text = decodeOfflineSegment(offline, prepared, source = "vad", rawPeak = rawPeak, rawRms = rawRms)
+            val text = decodeOfflineSegment(
+                offline = offline,
+                samples = prepared,
+                source = if (useHistory) "vad" else "vad_raw",
+                rawPeak = rawPeak,
+                rawRms = rawRms,
+            )
             // Zero decoded audio buffers immediately for privacy.
             prepared.fill(0f)
             historySlice.fill(0f)
             segmentSamples.fill(0f)
-            lastDecodedEndSample = maxOf(lastDecodedEndSample, expandedEnd)
+            val emitStart = if (useHistory) range!!.expandedStart else rawStart.coerceAtLeast(0L)
+            val emitCount = if (useHistory) {
+                (range!!.expandedEnd - range.expandedStart).coerceAtLeast(1L)
+            } else {
+                segmentSamples.size.toLong().coerceAtLeast(1L)
+            }
+            if (range != null) {
+                // Track VAD's actual rawEnd (not expandedEnd with post-roll) so post-roll never
+                // overlaps or clips the start of the immediately following utterance.
+                lastDecodedEndSample = maxOf(lastDecodedEndSample, range.rawEnd)
+            }
             if (text.isNotEmpty()) {
                 sessionEmittedUtterances++
-                listener.onUtteranceResult(text, expandedStart, (expandedEnd - expandedStart).coerceAtLeast(1L))
+                listener.onUtteranceResult(text, emitStart, emitCount)
             } else {
                 sessionEmptyDecodes++
             }
@@ -386,9 +419,9 @@ class MyboardAsrEngine(
     }
 
     /**
-     * Fallback on `finishSession()`: if the user spoke briefly and tapped Stop before Silero VAD
-     * crossed its onset threshold, decode the remaining genuinely audible tail so short words
-     * are never silently dropped — while ignoring quiet ambient room noise after prior utterances.
+     * Fallback on `finishSession()`: if the user spoke briefly/softly and tapped Stop before
+     * Silero VAD crossed its onset threshold, decode the active speech span in the remaining tail
+     * so short or quiet words are never silently dropped — while ignoring pure ambient room noise.
      */
     private fun decodeUncoveredTailIfAudible(
         offline: OfflineRecognizer,
@@ -403,36 +436,67 @@ class MyboardAsrEngine(
             }
             return
         }
-        // Avoid decoding long stretches of room noise after a prior VAD utterance already finished.
-        if (lastDecodedEndSample > 0L && tailLen > MAX_POST_UTTERANCE_TAIL_SAMPLES) {
-            diag('I', "tail_skip reason=post_utterance_too_long tailSamples=$tailLen")
+
+        val searchStart = when {
+            lastDecodedEndSample > 0L && tailLen > MAX_POST_UTTERANCE_TAIL_SAMPLES ->
+                tailEnd - MAX_POST_UTTERANCE_TAIL_SAMPLES
+            lastDecodedEndSample == 0L && tailLen > MAX_FIRST_TAIL_FALLBACK_SAMPLES ->
+                tailEnd - MAX_FIRST_TAIL_FALLBACK_SAMPLES
+            else -> tailStart
+        }
+
+        val window = recentAudio.slice(searchStart, tailEnd)
+        if (window.isEmpty()) return
+        val tailSelection = findAudibleTailRange(
+            windowSamples = window,
+            windowStartSample = searchStart,
+            isFirstUtterance = (lastDecodedEndSample == 0L),
+        )
+        if (tailSelection == null) {
+            val rms = computeRms(window)
+            val peak = maxAbs(window)
+            if (sessionEmittedUtterances == 0) {
+                diag(
+                    'W',
+                    "tail_skip reason=below_rms tailSamples=$tailLen rms=${formatFloat(rms)} " +
+                        "peak=${formatFloat(peak)} minFrameRms=$TAIL_FALLBACK_MIN_FRAME_RMS",
+                )
+            }
+            window.fill(0f)
             return
         }
 
-        val expandedStart = maxOf(0L, lastDecodedEndSample, tailStart - PRE_ROLL_SAMPLES)
-        val slice = recentAudio.slice(expandedStart, tailEnd)
-        if (slice.isEmpty()) return
-        val rms = computeRms(slice)
-        val peak = maxAbs(slice)
-        if (rms < TAIL_FALLBACK_MIN_RMS) {
-            if (sessionEmittedUtterances == 0) {
-                diag('W', "tail_skip reason=below_rms tailSamples=$tailLen rms=${formatFloat(rms)} peak=${formatFloat(peak)} minRms=$TAIL_FALLBACK_MIN_RMS")
-            }
+        val sliceStartIdx = (tailSelection.startSample - searchStart).toInt().coerceIn(0, window.size)
+        val sliceEndIdx = (tailSelection.endSample - searchStart).toInt().coerceIn(sliceStartIdx, window.size)
+        val slice = window.copyOfRange(sliceStartIdx, sliceEndIdx)
+        window.fill(0f)
+        if (slice.size < MIN_TAIL_FALLBACK_SAMPLES) {
             slice.fill(0f)
             return
         }
+
         val prepared = prepareOfflineSamples(
             rawSamples = slice,
             leadingPadSamples = LEADING_SILENCE_PAD_SAMPLES,
             trailingPadSamples = TRAILING_SILENCE_PAD_SAMPLES,
         )
-        val text = decodeOfflineSegment(offline, prepared, source = "tail", rawPeak = peak, rawRms = rms)
+        val text = decodeOfflineSegment(
+            offline = offline,
+            samples = prepared,
+            source = "tail",
+            rawPeak = tailSelection.peak,
+            rawRms = tailSelection.maxFrameRms,
+        )
         prepared.fill(0f)
         slice.fill(0f)
         lastDecodedEndSample = tailEnd
         if (text.isNotEmpty()) {
             sessionEmittedUtterances++
-            listener.onUtteranceResult(text, expandedStart, (tailEnd - expandedStart).coerceAtLeast(1L))
+            listener.onUtteranceResult(
+                text,
+                tailSelection.startSample,
+                (tailSelection.endSample - tailSelection.startSample).coerceAtLeast(1L),
+            )
         } else {
             sessionEmptyDecodes++
         }
@@ -642,19 +706,134 @@ class MyboardAsrEngine(
         const val SILERO_VAD_ASSET_PATH = "myboard/vad/silero_vad.onnx"
 
         /** Pre-roll real mic audio included before VAD onset so soft initial words are never clipped. */
-        internal const val PRE_ROLL_SAMPLES = SAMPLE_RATE / 2 // 500 ms
+        internal const val PRE_ROLL_SAMPLES = SAMPLE_RATE * 7 / 10 // 700 ms
+        /** For the very first utterance, anchor to sample 0 if VAD onset is within 2.0 s of tap. */
+        internal const val FIRST_UTTERANCE_ANCHOR_ZERO_SAMPLES = SAMPLE_RATE * 2 // 2.0 s
+        /** Pre-roll for the first utterance when the user waited >2.0 s before speaking. */
+        internal const val FIRST_UTTERANCE_PRE_ROLL_SAMPLES = SAMPLE_RATE // 1.0 s
         /** Real trailing audio margin included after VAD segment end when available. */
         internal const val POST_ROLL_SAMPLES = SAMPLE_RATE / 5 // 200 ms
+        /** Trailing margin preserved around active speech in tail-fallback decode. */
+        internal const val TAIL_POST_ROLL_SAMPLES = SAMPLE_RATE * 3 / 10 // 300 ms
         /** Clean silence boundary padding for Parakeet FastConformer's 8x subsampling receptive field. */
         internal const val LEADING_SILENCE_PAD_SAMPLES = SAMPLE_RATE / 5 // 200 ms
         internal const val TRAILING_SILENCE_PAD_SAMPLES = SAMPLE_RATE / 5 // 200 ms
         private const val MAX_HISTORY_SAMPLES = SAMPLE_RATE * 25 // 25 s bounded ring (~1.6 MB)
-        private const val MIN_TAIL_FALLBACK_SAMPLES = SAMPLE_RATE / 6 // ~166 ms
-        private const val MAX_POST_UTTERANCE_TAIL_SAMPLES = SAMPLE_RATE * 4 // 4 s max post-utterance tail
-        private const val TAIL_FALLBACK_MIN_RMS = 0.012f
-        private const val NORMALIZE_MIN_PEAK = 0.005f
+        private const val MIN_TAIL_FALLBACK_SAMPLES = SAMPLE_RATE / 8 // 125 ms
+        private const val MAX_POST_UTTERANCE_TAIL_SAMPLES = SAMPLE_RATE * 4 // 4 s trailing search after prior utterance
+        private const val MAX_FIRST_TAIL_FALLBACK_SAMPLES = SAMPLE_RATE * 20 // 20 s max single fallback
+        internal const val TAIL_FALLBACK_MIN_FRAME_RMS = 0.0012f
+        internal const val TAIL_FALLBACK_MIN_PEAK = 0.0030f
+        private const val NORMALIZE_MIN_PEAK = 0.002f
         private const val NORMALIZE_TARGET_PEAK = 0.25f
-        private const val NORMALIZE_MAX_GAIN = 6.0f
+        private const val NORMALIZE_MAX_GAIN = 24.0f
+
+        internal data class ExpandedSegmentRange(
+            val expandedStart: Long,
+            val expandedEnd: Long,
+            val rawEnd: Long,
+        )
+
+        internal data class AudibleTailSelection(
+            val startSample: Long,
+            val endSample: Long,
+            val maxFrameRms: Float,
+            val peak: Float,
+        )
+
+        /**
+         * Expands a Silero VAD segment with generous leading pre-roll and trailing margin against
+         * [SessionAudioHistory] without ever overlapping or clipping the start of a subsequent
+         * utterance. Returns `null` if [rawStart] falls outside the session history bounds.
+         */
+        internal fun computeExpandedSegmentRange(
+            rawStart: Long,
+            rawLength: Int,
+            lastDecodedEndSample: Long,
+            totalHistorySamples: Long,
+        ): ExpandedSegmentRange? {
+            if (rawStart < 0L || rawLength <= 0 || rawStart > totalHistorySamples) {
+                return null
+            }
+            val rawEnd = minOf(rawStart + rawLength.toLong(), totalHistorySamples)
+            val expandedStart = if (lastDecodedEndSample <= 0L) {
+                if (rawStart <= FIRST_UTTERANCE_ANCHOR_ZERO_SAMPLES) {
+                    0L
+                } else {
+                    maxOf(0L, rawStart - FIRST_UTTERANCE_PRE_ROLL_SAMPLES)
+                }
+            } else {
+                // Never push expandedStart past rawStart even if a prior segment was close by.
+                val floorStart = minOf(rawStart, lastDecodedEndSample)
+                maxOf(0L, floorStart, rawStart - PRE_ROLL_SAMPLES)
+            }
+            val expandedEnd = maxOf(rawEnd, minOf(totalHistorySamples, rawEnd + POST_ROLL_SAMPLES))
+            return ExpandedSegmentRange(
+                expandedStart = expandedStart,
+                expandedEnd = expandedEnd,
+                rawEnd = rawEnd,
+            )
+        }
+
+        /**
+         * Scans [windowSamples] in 32 ms frames to detect short or quiet speech that Silero VAD
+         * did not segment before Stop, returning a trimmed slice with generous pre-roll/post-roll
+         * (or `null` if only ambient room noise is present).
+         */
+        internal fun findAudibleTailRange(
+            windowSamples: FloatArray,
+            windowStartSample: Long,
+            isFirstUtterance: Boolean,
+        ): AudibleTailSelection? {
+            if (windowSamples.size < MIN_TAIL_FALLBACK_SAMPLES) return null
+
+            var maxFrameRms = 0f
+            var overallPeak = 0f
+            var firstActiveOffset = -1
+            var lastActiveEndOffset = -1
+
+            var offset = 0
+            while (offset < windowSamples.size) {
+                val end = minOf(offset + VAD_WINDOW_SIZE, windowSamples.size)
+                var sumSq = 0.0
+                var framePeak = 0f
+                for (i in offset until end) {
+                    val v = windowSamples[i]
+                    val a = kotlin.math.abs(v)
+                    if (a > framePeak) framePeak = a
+                    sumSq += v.toDouble() * v.toDouble()
+                }
+                val frameRms = kotlin.math.sqrt(sumSq / (end - offset)).toFloat()
+                if (frameRms > maxFrameRms) maxFrameRms = frameRms
+                if (framePeak > overallPeak) overallPeak = framePeak
+                if (frameRms >= TAIL_FALLBACK_MIN_FRAME_RMS && framePeak >= TAIL_FALLBACK_MIN_PEAK) {
+                    if (firstActiveOffset < 0) firstActiveOffset = offset
+                    lastActiveEndOffset = end
+                }
+                offset = end
+            }
+
+            if (firstActiveOffset < 0 || lastActiveEndOffset <= firstActiveOffset) {
+                return null
+            }
+
+            val firstActiveAbs = windowStartSample + firstActiveOffset.toLong()
+            val lastActiveEndAbs = windowStartSample + lastActiveEndOffset.toLong()
+            val windowEndAbs = windowStartSample + windowSamples.size.toLong()
+
+            val startSample = if (isFirstUtterance && firstActiveAbs <= FIRST_UTTERANCE_ANCHOR_ZERO_SAMPLES) {
+                windowStartSample
+            } else {
+                maxOf(windowStartSample, firstActiveAbs - PRE_ROLL_SAMPLES)
+            }
+            val endSample = minOf(windowEndAbs, lastActiveEndAbs + TAIL_POST_ROLL_SAMPLES)
+            return AudibleTailSelection(
+                startSample = startSample,
+                endSample = endSample,
+                maxFrameRms = maxFrameRms,
+                peak = overallPeak,
+            )
+        }
 
         internal fun computeRms(samples: FloatArray): Float {
             if (samples.isEmpty()) return 0f
