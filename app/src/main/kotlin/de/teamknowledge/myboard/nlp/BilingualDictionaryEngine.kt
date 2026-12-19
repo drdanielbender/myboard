@@ -43,6 +43,9 @@ import kotlin.math.min
 class BilingualDictionaryEngine private constructor(
     private val trie: CompactWordTrie,
 ) {
+    /** Optional thread-safe personal learned/blocked word & user-dictionary overlay. */
+    @Volatile
+    var personalOverlay: PersonalLexiconOverlay? = null
     data class Entry(
         val canonical: String,
         val deFreq: Int,
@@ -67,9 +70,23 @@ class BilingualDictionaryEngine private constructor(
     val size: Int get() = trie.size
 
     /**
-     * Returns true if [word] is an exact valid word in either German or English.
+     * Returns true if [word] is an exact valid word in the immutable base DE/EN dictionary
+     * (excluding the personal overlay).
+     */
+    fun isValidInBaseDict(word: String, allowPossiblyOffensive: Boolean = false): Boolean {
+        return lookupExactOrTitleCaseEntryIndex(word, allowPossiblyOffensive) >= 0
+    }
+
+    /**
+     * Returns true if [word] is an exact valid word in either German or English (including confirmed
+     * personal/user-dictionary words, excluding explicitly blocked words).
      */
     fun isValidWord(word: String, allowPossiblyOffensive: Boolean = false): Boolean {
+        val overlay = personalOverlay
+        if (overlay != null) {
+            if (overlay.isBlocked(word)) return false
+            if (overlay.isConfirmedPersonalWord(word)) return true
+        }
         return lookupExactOrTitleCaseEntryIndex(word, allowPossiblyOffensive) >= 0
     }
 
@@ -116,6 +133,11 @@ class BilingualDictionaryEngine private constructor(
         languageBias: LanguageBias = LanguageBias.BOTH,
         allowPossiblyOffensive: Boolean = false,
     ): Boolean {
+        val overlay = personalOverlay
+        if (overlay != null) {
+            if (overlay.isBlocked(word)) return false
+            if (overlay.isConfirmedPersonalWord(word)) return true
+        }
         val idx = lookupExactOrTitleCaseEntryIndex(word, allowPossiblyOffensive)
         if (idx < 0) return false
         val effFreq = effectiveFreqForLanguage(trie.deFreqAt(idx), trie.enFreqAt(idx), languageBias)
@@ -207,6 +229,7 @@ class BilingualDictionaryEngine private constructor(
         val lower = typedWord.lowercase(Locale.ROOT)
         val stripped = GermanFolding.stripUmlauts(lower)
         val isTypedProtected = isProtectedValidWord(typedWord, languageBias, allowPossiblyOffensive)
+        val overlay = personalOverlay
         val bestByDisplay = HashMap<String, DictCandidate>(32)
 
         fun considerRaw(
@@ -216,20 +239,25 @@ class BilingualDictionaryEngine private constructor(
             isOffensive: Boolean,
             editCost: Double,
             isPrefix: Boolean,
+            applyPersonalBoost: Boolean = true,
         ) {
             if (!allowPossiblyOffensive && isOffensive) return
+            if (overlay != null && overlay.isBlocked(canonical)) return
+            val boost = if (applyPersonalBoost && overlay != null) overlay.baseDictBoostFor(canonical) else 0
+            val boostedDeFreq = if (deFreq > 0) min(255, deFreq + boost) else 0
+            val boostedEnFreq = if (enFreq > 0) min(255, enFreq + boost) else 0
             val display = GermanFolding.applyCaseStyle(typedWord, canonical, sentenceStart)
             val isExact = display == typedWord
-            val effFreq = effectiveFreqForLanguage(deFreq, enFreq, languageBias)
-            val baseFreq = if (effFreq > 0) effFreq else max(deFreq, enFreq)
+            val effFreq = effectiveFreqForLanguage(boostedDeFreq, boostedEnFreq, languageBias)
+            val baseFreq = if (effFreq > 0) effFreq else max(boostedDeFreq, boostedEnFreq)
             val freqNorm = (baseFreq / 255.0).coerceIn(0.0, 1.0)
             val score = computeScore(
                 freqNorm = freqNorm,
                 editCost = editCost,
                 isExact = isExact,
                 isPrefix = isPrefix,
-                deFreq = deFreq,
-                enFreq = enFreq,
+                deFreq = boostedDeFreq,
+                enFreq = boostedEnFreq,
                 languageBias = languageBias,
             )
             val confidence = computeConfidence(
@@ -255,8 +283,8 @@ class BilingualDictionaryEngine private constructor(
                 isExact = isExact,
                 isPrefix = isPrefix,
                 isAutoCommitCandidate = eligibleAutoCommit,
-                deFreq = deFreq,
-                enFreq = enFreq,
+                deFreq = boostedDeFreq,
+                enFreq = boostedEnFreq,
             )
             val existing = bestByDisplay[display]
             if (existing == null) {
@@ -303,6 +331,27 @@ class BilingualDictionaryEngine private constructor(
                     else -> UMLAUT_STRIP_COST
                 }
                 considerEntryIdx(idx, editCost = cost, isPrefix = false)
+            }
+        }
+        // Personal learned & user-dictionary exact / case / umlaut lookup
+        if (overlay != null) {
+            for (pe in overlay.lookupByStripped(stripped)) {
+                val cost = when {
+                    pe.word == typedWord -> 0.0
+                    GermanFolding.applyCaseStyle(typedWord, pe.word, sentenceStart) == typedWord -> 0.0
+                    pe.word.equals(typedWord, ignoreCase = true) -> CASE_FOLD_COST
+                    else -> UMLAUT_STRIP_COST
+                }
+                val pf = pe.effectiveOverlayFreq()
+                considerRaw(
+                    canonical = pe.word,
+                    deFreq = pf,
+                    enFreq = pf,
+                    isOffensive = false,
+                    editCost = cost,
+                    isPrefix = false,
+                    applyPersonalBoost = false,
+                )
             }
         }
 
@@ -361,6 +410,22 @@ class BilingualDictionaryEngine private constructor(
                 }
             }
 
+            // Personal learned & user-dictionary fuzzy typo search (`Mybaord` -> `Myboard`)
+            if (overlay != null) {
+                for ((pe, cost) in overlay.searchFuzzy(lower, stripped, layout, budget)) {
+                    val pf = pe.effectiveOverlayFreq()
+                    considerRaw(
+                        canonical = pe.word,
+                        deFreq = pf,
+                        enFreq = pf,
+                        isOffensive = false,
+                        editCost = cost,
+                        isPrefix = false,
+                        applyPersonalBoost = false,
+                    )
+                }
+            }
+
             // Also run a tight fuzzy pass on collapsed digraphs when no strong hit exists yet
             // (handles combined ASCII digraph + 1-key typo, e.g. `strassw` -> `Straße`, `fuerr` -> `für`)
             if (digraphVariants.isNotEmpty()) {
@@ -413,6 +478,27 @@ class BilingualDictionaryEngine private constructor(
                 }
                 val prefixPenalty = basePrefixCost + min(extraChars, 8) * stepCost
                 considerEntryIdx(idx, editCost = prefixPenalty, isPrefix = true)
+            }
+            if (overlay != null) {
+                for (pe in overlay.collectPrefixes(stripped, maxResults = 6)) {
+                    val extraChars = (pe.word.length - typedWord.length).coerceAtLeast(1)
+                    val (basePrefixCost, stepCost) = when {
+                        stripped.length >= 4 -> 0.08 to 0.022
+                        stripped.length == 3 -> 0.16 to 0.032
+                        else -> 0.28 to 0.055
+                    }
+                    val prefixPenalty = basePrefixCost + min(extraChars, 8) * stepCost
+                    val pf = pe.effectiveOverlayFreq()
+                    considerRaw(
+                        canonical = pe.word,
+                        deFreq = pf,
+                        enFreq = pf,
+                        isOffensive = false,
+                        editCost = prefixPenalty,
+                        isPrefix = true,
+                        applyPersonalBoost = false,
+                    )
+                }
             }
         }
 

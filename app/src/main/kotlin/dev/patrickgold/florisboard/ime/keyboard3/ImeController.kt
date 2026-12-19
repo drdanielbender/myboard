@@ -502,7 +502,7 @@ class ImeController(
                 endCursorOffset = plan.newSelection.min,
                 candidate = decision.candidate,
             )
-            myboardSuggestionBridge?.notifyCandidateAccepted(decision.candidate)
+            myboardSuggestionBridge?.notifyCandidateAccepted(decision.candidate, isPrivate = isPrivateSession)
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivate = false)
             return true
         }
@@ -510,10 +510,13 @@ class ImeController(
         override fun emitText(value: K3String) {
             // MYBOARD-TEMP: Word-boundary auto-commit hook (Space, punctuation, newline) with 1-step revert tracking.
             val rawText = value.toText()
-            if (AutoCommitRevertTracker.isAutoCommitTrigger(rawText, state.flags.keyVariation) &&
-                tryMyboardAutoCommit(trailingSeparator = rawText)
-            ) {
-                return
+            if (AutoCommitRevertTracker.isAutoCommitTrigger(rawText, state.flags.keyVariation)) {
+                if (tryMyboardAutoCommit(trailingSeparator = rawText)) {
+                    return
+                }
+                if (!state.editor.info.isRawInputEditor && !isPrivateSession) {
+                    myboardSuggestionBridge?.onWordCommitted(state.content, isPrivate = false)
+                }
             }
             myboardSuggestionBridge?.clearPendingRevert()
             cancelPendingBackspaceSync()
@@ -659,7 +662,13 @@ class ImeController(
                         state.editor.replaceBeforeCursor(plan.charsToDeleteBeforeCursor, plan.textToInsert)
                         resetContent(plan.newSelection, plan.newSurroundingText)
                         expectedSelectionTracker.push(state.content.selection)
-                        revert.revertedCandidate?.let { myboardSuggestionBridge?.notifyCandidateReverted(it) }
+                        revert.revertedCandidate?.let {
+                            myboardSuggestionBridge?.notifyCandidateReverted(
+                                candidate = it,
+                                originalWord = revert.restoreText,
+                                isPrivate = isPrivateSession,
+                            )
+                        }
                         myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
                         return
                     }
@@ -828,7 +837,7 @@ class ImeController(
             )
             resetContent(plan.newSelection, plan.newSurroundingText)
             expectedSelectionTracker.push(state.content.selection)
-            myboardSuggestionBridge?.notifyCandidateAccepted(candidate)
+            myboardSuggestionBridge?.notifyCandidateAccepted(candidate, isPrivate = isPrivateSession)
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
             return true
         }

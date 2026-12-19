@@ -32,6 +32,7 @@ import de.teamknowledge.myboard.nlp.AutoCommitMode
 import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
 import de.teamknowledge.myboard.nlp.CandidateScoreFusion
 import de.teamknowledge.myboard.nlp.MyboardAiRuntimeConfig
+import de.teamknowledge.myboard.nlp.PersonalLexiconStore
 import de.teamknowledge.myboard.nlp.MyboardModelRepository
 import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
 import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
@@ -104,6 +105,7 @@ class NlpManager(context: Context) {
     )
     private val myboardModelRepo = MyboardModelRepository(context)
     private val myboardAsrRepo = MyboardAsrModelRepository(context)
+    val myboardPersonalLexiconStore = PersonalLexiconStore(context)
     private val autoCommitRevertTracker = AutoCommitRevertTracker()
     val myboardMlResidencyCoordinator: MyboardMlResidencyCoordinator = MyboardMlResidencyCoordinator(
         llmBackend = myboardLlmClient,
@@ -152,6 +154,7 @@ class NlpManager(context: Context) {
                 }
             }
         },
+        personalLexiconStore = myboardPersonalLexiconStore,
     )
     private val providers = guardedByLock {
         mapOf(
@@ -241,6 +244,7 @@ class NlpManager(context: Context) {
             activeModelPath = modelPath,
             autoCommitEnabled = runCatching { myboardAiPrefs.autoCommitEnabled.get() }.getOrDefault(true),
             autoAcceptMostLikelyWord = runCatching { myboardAiPrefs.autoAcceptMostLikelyWord.get() }.getOrDefault(false),
+            personalLearningEnabled = runCatching { myboardAiPrefs.personalLearningEnabled.get() }.getOrDefault(false),
             nThreads = runCatching { myboardAiPrefs.threads.get() }.getOrDefault(2),
             nCtx = runCatching { myboardAiPrefs.contextTokens.get() }.getOrDefault(256),
             idleUnloadSeconds = runCatching { myboardAiPrefs.idleUnloadSeconds.get() }.getOrDefault(60),
@@ -381,20 +385,39 @@ class NlpManager(context: Context) {
 
         override fun resetAutoCommitSession() {
             autoCommitRevertTracker.resetSession()
+            myboardTransformerProvider.onNewInputSession()
         }
 
-        override fun notifyCandidateAccepted(candidate: SuggestionCandidate) {
+        override fun notifyCandidateAccepted(candidate: SuggestionCandidate, isPrivate: Boolean) {
             if (candidate.secondaryText?.toString() == AutoCommitRevertTracker.VERBATIM_KEEP_LABEL) {
                 autoCommitRevertTracker.suppressWord(candidate.text.toString())
+            }
+            if (!isPrivate && !isCurrentSessionPrivate()) {
+                myboardTransformerProvider.recordCandidateAccepted(candidate, isPrivate = false)
             }
             scope.launch {
                 candidate.sourceProvider?.notifySuggestionAccepted(subtypeManager.activeSubtype, candidate)
             }
         }
 
-        override fun notifyCandidateReverted(candidate: SuggestionCandidate) {
+        override fun notifyCandidateReverted(
+            candidate: SuggestionCandidate,
+            originalWord: String,
+            isPrivate: Boolean,
+        ) {
+            if (!isPrivate && !isCurrentSessionPrivate() && originalWord.isNotEmpty()) {
+                myboardTransformerProvider.recordAutoCommitReverted(originalWord, isPrivate = false)
+            }
             scope.launch {
                 candidate.sourceProvider?.notifySuggestionReverted(subtypeManager.activeSubtype, candidate)
+            }
+        }
+
+        override fun onWordCommitted(content: K3Content, isPrivate: Boolean) {
+            if (isPrivate || isCurrentSessionPrivate()) return
+            val parsed = MyboardTextContext.parse(content) ?: return
+            if (parsed.currentWord.isNotEmpty() && !parsed.isCursorInsideWord) {
+                myboardTransformerProvider.recordVerbatimWordCommitted(parsed.currentWord, isPrivate = false)
             }
         }
     }

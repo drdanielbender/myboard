@@ -55,5 +55,10 @@ fun DictionaryScreen() = FlorisScreen {
             onClick = { navController.navigate(Routes.Settings.UserDictionary(UserDictionaryType.FLORIS)) },
             enabledIf = { prefs.dictionary.enableFlorisUserDictionary isEqualTo true },
         )
+        Preference(
+            title = "Myboard Learned Words",
+            summary = "Inspect, add, block, or export locally learned words",
+            onClick = { navController.navigate(Routes.Settings.MyboardLearnedWords) },
+        )
     }
 }

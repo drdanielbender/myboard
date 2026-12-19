@@ -49,6 +49,12 @@ abstract class MyboardAiPreferenceModel : PreferenceModel() {
         default = false,
     )
 
+    /** Opt-in local learning of personal words (from `keep` taps and repeated typing outside private fields). */
+    val personalLearningEnabled = boolean(
+        key = "myboard_ai__personal_learning_enabled",
+        default = false,
+    )
+
     /** Remembers whether the user unfolded the Smartbar shared quick-action icons. */
     val smartbarActionsUserUnfolded = boolean(
         key = "myboard_ai__smartbar_actions_user_unfolded",

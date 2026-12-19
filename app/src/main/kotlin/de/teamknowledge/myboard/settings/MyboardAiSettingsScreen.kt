@@ -55,6 +55,9 @@ import de.teamknowledge.myboard.ml.MlResidencyPolicy
 import de.teamknowledge.myboard.ml.ModelImportProgress
 import de.teamknowledge.myboard.ml.ModelImportStage
 import de.teamknowledge.myboard.nlp.MyboardModelRepository
+import androidx.compose.material.icons.filled.School
+import dev.patrickgold.florisboard.app.LocalNavController
+import dev.patrickgold.florisboard.app.Routes
 import dev.patrickgold.florisboard.app.components.FlorisScreenNg
 import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
 import dev.patrickgold.florisboard.app.components.SegmentedListColumn
@@ -73,13 +76,20 @@ import org.florisboard.lib.compose.FlorisWarningCard
 @Composable
 fun MyboardAiSettingsScreen() {
     val context = LocalContext.current
+    val navController = LocalNavController.current
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     val aiPrefs by MyboardAiPreferenceStore
     val nlpManager by context.nlpManager()
     val llmClient = nlpManager.myboardLlmClient
     val residencyCoordinator = nlpManager.myboardMlResidencyCoordinator
+    val personalLexiconStore = nlpManager.myboardPersonalLexiconStore
+    val personalSnapshot by personalLexiconStore.snapshotFlow.collectAsState()
     val repository = remember(context) { MyboardModelRepository(context) }
+
+    LaunchedEffect(personalLexiconStore) {
+        personalLexiconStore.ensureLoaded()
+    }
 
     val aiEnabled by aiPrefs.enabled.collectAsState()
     val activeModelName by aiPrefs.activeModelFileName.collectAsState()
@@ -172,7 +182,7 @@ fun MyboardAiSettingsScreen() {
             }
 
             SegmentedListColumn(title = "Bilingual Engine & Runtime") {
-                val count = 4
+                val count = 6
                 SwitchPreference(
                     aiPrefs.enabled,
                     shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -194,8 +204,22 @@ fun MyboardAiSettingsScreen() {
                     summary = "Auto-accept the top predicted word or completion (not only high-confidence typo fixes) when typed text isn't a valid DE/EN word",
                     enabledIf = { (aiPrefs.enabled isEqualTo true) and (aiPrefs.autoCommitEnabled isEqualTo true) },
                 )
-                Preference(
+                SwitchPreference(
+                    aiPrefs.personalLearningEnabled,
                     shapes = ListItemDefaults.segmentedShapes(3, count),
+                    icon = Icons.Default.School,
+                    title = "Learn personal words",
+                    summary = "Saves words you tap 'keep' on or type deliberately across 2+ sessions (never records passwords or incognito)",
+                    enabledIf = { aiPrefs.enabled isEqualTo true },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    title = "Manage Learned Words",
+                    summary = "${personalSnapshot.confirmedWords.size} learned, ${personalSnapshot.blockedWords.size} blocked — inspect, add, delete, or import/export TSV",
+                    onClick = { navController.navigate(Routes.Settings.MyboardLearnedWords) },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(5, count),
                     icon = Icons.Default.Memory,
                     title = "LLM Process (:ml) Status",
                     summary = buildStatusSummary(mlStatus, modelInfo.description, modelInfo.nCtx, modelInfo.nThreads),

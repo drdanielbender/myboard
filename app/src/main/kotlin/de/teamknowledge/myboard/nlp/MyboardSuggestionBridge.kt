@@ -55,10 +55,13 @@ interface MyboardSuggestionBridge {
     fun resetAutoCommitSession()
 
     /** Notifies the active suggestion provider that [candidate] was accepted. */
-    fun notifyCandidateAccepted(candidate: SuggestionCandidate)
+    fun notifyCandidateAccepted(candidate: SuggestionCandidate, isPrivate: Boolean = false)
 
     /** Notifies the active suggestion provider that [candidate] was reverted. */
-    fun notifyCandidateReverted(candidate: SuggestionCandidate)
+    fun notifyCandidateReverted(candidate: SuggestionCandidate, originalWord: String = "", isPrivate: Boolean = false)
+
+    /** Records a deliberately committed verbatim word at a word boundary (when auto-commit did not replace it). */
+    fun onWordCommitted(content: K3Content, isPrivate: Boolean) {}
 }
 
 data class AutoCommitDecision(

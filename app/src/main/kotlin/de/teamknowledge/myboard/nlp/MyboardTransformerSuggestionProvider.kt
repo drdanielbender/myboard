@@ -35,6 +35,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.k3lp.runtime.K3Content
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.exp
 import kotlin.math.min
@@ -47,6 +48,7 @@ data class MyboardAiRuntimeConfig(
     val activeModelPath: String? = null,
     val autoCommitEnabled: Boolean = true,
     val autoAcceptMostLikelyWord: Boolean = false,
+    val personalLearningEnabled: Boolean = false,
     val nThreads: Int = MyboardLlmEngine.DEFAULT_THREADS,
     val nCtx: Int = MyboardLlmEngine.DEFAULT_CTX,
     val idleUnloadSeconds: Int = 60,
@@ -398,6 +400,8 @@ class MyboardTransformerSuggestionProvider(
     private val configProvider: () -> MyboardAiRuntimeConfig,
     private val dictionaryLoader: suspend () -> BilingualDictionaryEngine?,
     private val onRefinedCandidates: (requestEpoch: Long, candidates: List<SuggestionCandidate>) -> Unit = { _, _ -> },
+    private val personalLexiconStore: PersonalLexiconStore? = null,
+    private val personalOverlay: PersonalLexiconOverlay? = personalLexiconStore?.overlay,
     ioDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : SuggestionProvider {
 
@@ -406,11 +410,13 @@ class MyboardTransformerSuggestionProvider(
         llmBackend: MyboardLlmBackend,
         configProvider: () -> MyboardAiRuntimeConfig,
         onRefinedCandidates: (requestEpoch: Long, candidates: List<SuggestionCandidate>) -> Unit,
+        personalLexiconStore: PersonalLexiconStore? = null,
     ) : this(
         llmBackend = llmBackend,
         configProvider = configProvider,
         dictionaryLoader = {
             withContext(Dispatchers.IO) {
+                personalLexiconStore?.ensureLoaded()
                 val binStream = openAssetWithFallback(context, ASSET_BINARY_TRIE, ASSET_BINARY_TRIE_PLAIN)
                 if (binStream != null) {
                     runCatching {
@@ -426,6 +432,8 @@ class MyboardTransformerSuggestionProvider(
             }
         },
         onRefinedCandidates = onRefinedCandidates,
+        personalLexiconStore = personalLexiconStore,
+        personalOverlay = personalLexiconStore?.overlay,
     )
 
     override val providerId: String = ProviderId
@@ -435,6 +443,7 @@ class MyboardTransformerSuggestionProvider(
     @Volatile
     private var dictionary: BilingualDictionaryEngine? = null
     private val requestEpoch = AtomicLong(0L)
+    private val learningSessionId = AtomicInteger(1)
     @Volatile
     private var debounceJob: Job? = null
     @Volatile
@@ -449,10 +458,23 @@ class MyboardTransformerSuggestionProvider(
     }
 
     private suspend fun ensureDictionaryLoaded(): BilingualDictionaryEngine? {
-        dictionary?.let { return it }
+        dictionary?.let {
+            if (it.personalOverlay == null && personalOverlay != null) {
+                it.personalOverlay = personalOverlay
+            }
+            return it
+        }
         return dictInitMutex.withLock {
-            dictionary?.let { return@withLock it }
+            dictionary?.let {
+                if (it.personalOverlay == null && personalOverlay != null) {
+                    it.personalOverlay = personalOverlay
+                }
+                return@withLock it
+            }
             val loaded = runCatching { dictionaryLoader() }.getOrNull()
+            if (loaded != null && personalOverlay != null) {
+                loaded.personalOverlay = personalOverlay
+            }
             dictionary = loaded
             loaded
         }
@@ -495,11 +517,78 @@ class MyboardTransformerSuggestionProvider(
      */
     fun onFinishInputView() {
         requestEpoch.incrementAndGet()
+        learningSessionId.incrementAndGet()
         debounceJob?.cancel()
         debounceJob = null
         lastEmittedCandidates = emptyList()
         val idleMs = configProvider().idleUnloadSeconds.coerceAtLeast(5) * 1000L
         llmBackend.notifyIdle(idleMs)
+    }
+
+    /**
+     * Advances the input session counter (called when switching fields) so implicit two-strike
+     * personal word promotion requires deliberate reuse across distinct sessions.
+     */
+    fun onNewInputSession() {
+        learningSessionId.incrementAndGet()
+    }
+
+    fun recordCandidateAccepted(candidate: SuggestionCandidate, isPrivate: Boolean) {
+        if (isPrivate) return
+        val config = configProvider()
+        if (!config.enabled || !config.personalLearningEnabled) return
+        val word = candidate.text.toString().trim()
+        if (word.isEmpty()) return
+        val dict = dictionary ?: return
+        val inBase = dict.isValidInBaseDict(word, allowPossiblyOffensive = true)
+        val session = learningSessionId.get()
+        val isKeep = candidate.secondaryText?.toString() == AutoCommitRevertTracker.VERBATIM_KEEP_LABEL
+        if (isKeep) {
+            if (personalLexiconStore != null) {
+                personalLexiconStore.recordExplicitKeep(word, alreadyInBaseDict = inBase, sessionId = session)
+            } else {
+                personalOverlay?.recordExplicitKeep(word, alreadyInBaseDict = inBase, sessionId = session)
+            }
+        } else if (inBase) {
+            // Gently boost frequency of regularly accepted dictionary words
+            if (personalLexiconStore != null) {
+                personalLexiconStore.recordWordCommitted(word, alreadyInBaseDict = true, sessionId = session)
+            } else {
+                personalOverlay?.recordWordCommitted(word, alreadyInBaseDict = true, sessionId = session)
+            }
+        }
+    }
+
+    fun recordVerbatimWordCommitted(word: String, isPrivate: Boolean) {
+        if (isPrivate) return
+        val config = configProvider()
+        if (!config.enabled || !config.personalLearningEnabled) return
+        val clean = word.trim()
+        if (clean.isEmpty()) return
+        val dict = dictionary ?: return
+        val inBase = dict.isValidInBaseDict(clean, allowPossiblyOffensive = true)
+        val session = learningSessionId.get()
+        if (personalLexiconStore != null) {
+            personalLexiconStore.recordWordCommitted(clean, alreadyInBaseDict = inBase, sessionId = session)
+        } else {
+            personalOverlay?.recordWordCommitted(clean, alreadyInBaseDict = inBase, sessionId = session)
+        }
+    }
+
+    fun recordAutoCommitReverted(originalWord: String, isPrivate: Boolean) {
+        if (isPrivate) return
+        val config = configProvider()
+        if (!config.enabled || !config.personalLearningEnabled) return
+        val clean = originalWord.trim()
+        if (clean.isEmpty()) return
+        val dict = dictionary ?: return
+        val inBase = dict.isValidInBaseDict(clean, allowPossiblyOffensive = true)
+        val session = learningSessionId.get()
+        if (personalLexiconStore != null) {
+            personalLexiconStore.recordAutoCommitReverted(clean, alreadyInBaseDict = inBase, sessionId = session)
+        } else {
+            personalOverlay?.recordAutoCommitReverted(clean, alreadyInBaseDict = inBase, sessionId = session)
+        }
     }
 
     override suspend fun suggest(
@@ -828,6 +917,7 @@ class MyboardTransformerSuggestionProvider(
     }
 
     private fun isWordAllowed(dict: BilingualDictionaryEngine?, word: String): Boolean {
+        if (personalOverlay?.isBlocked(word) == true) return false
         if (dict == null) return true
         // If word is in dictionary as offensive, isValidWord(..., allowPossiblyOffensive = false) is false
         // while isValidWord(..., allowPossiblyOffensive = true) is true.
@@ -854,7 +944,24 @@ class MyboardTransformerSuggestionProvider(
     }
 
     override suspend fun removeSuggestion(subtype: Subtype, candidate: SuggestionCandidate): Boolean {
-        return false
+        val word = candidate.text.toString().trim()
+        if (word.isEmpty()) return false
+        if (candidate.secondaryText?.toString() == AutoCommitRevertTracker.VERBATIM_KEEP_LABEL) return false
+        val store = personalLexiconStore
+        val overlay = personalOverlay ?: return false
+        val wasPersonal = overlay.isConfirmedPersonalWord(word)
+        val inBase = dictionary?.isValidInBaseDict(word, allowPossiblyOffensive = true) == true
+        return when {
+            wasPersonal && !inBase -> {
+                if (store != null) store.deleteWord(word) else overlay.deleteWord(word)
+            }
+            inBase -> {
+                if (store != null) store.blockWord(word) else overlay.blockWord(word) != null
+            }
+            else -> {
+                if (store != null) store.deleteWord(word) else overlay.deleteWord(word)
+            }
+        }
     }
 
     override suspend fun getListOfWords(subtype: Subtype): List<String> {
