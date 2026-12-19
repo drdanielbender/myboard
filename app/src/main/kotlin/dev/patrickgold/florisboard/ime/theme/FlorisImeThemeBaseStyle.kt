@@ -66,14 +66,6 @@ val FlorisImeThemeBaseStyle = SnyggStylesheet.v2 {
         background = `var`("--surface-variant")
         foreground = `var`("--on-surface")
     }
-    FlorisImeUi.Key.elementName(ImeUiAttrs.Output.eqAnyOf(ImeActions.Enter)) {
-        background = `var`("--primary")
-        foreground = `var`("--on-surface")
-    }
-    FlorisImeUi.Key.elementName(ImeUiAttrs.Output.eqAnyOf(ImeActions.Enter), selector = SnyggSelector.PRESSED) {
-        background = `var`("--primary-variant")
-        foreground = `var`("--on-surface")
-    }
     FlorisImeUi.Key.elementName(ImeUiAttrs.Output.eqAnyOf(" ".asK3String())) {
         background = `var`("--surface")
         foreground = `var`("--on-surface")

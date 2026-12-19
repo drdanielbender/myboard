@@ -73,15 +73,6 @@
     "background": "var(--surface)",
     "foreground": "var(--on-surface)"
   },
-  "key[code=10]": {
-    "background": "var(--primary)",
-    "foreground": "var(--on-surface)",
-    "margin": "0dp 6dp"
-  },
-  "key[code=10]:pressed": {
-    "background": "var(--primary-variant)",
-    "foreground": "var(--on-surface)"
-  },
   "key[code=32]": {
     "background": "var(--surface)",
     "foreground": "var(--on-surface-variant)",

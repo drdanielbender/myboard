@@ -74,22 +74,6 @@
     "background": "var(--surface-variant)",
     "foreground": "var(--on-surface)"
   },
-  "key[code=10]": {
-    "background": "var(--primary)",
-    "foreground": "var(--on-surface)"
-  },
-  "key[output=`@k3:action/enter`]": {
-    "background": "var(--primary)",
-    "foreground": "var(--on-surface)"
-  },
-  "key[code=10]:pressed": {
-    "background": "var(--primary-variant)",
-    "foreground": "var(--on-surface)"
-  },
-  "key[output=`@k3:action/enter`]:pressed": {
-    "background": "var(--primary-variant)",
-    "foreground": "var(--on-surface)"
-  },
   "key[code=32]": {
     "background": "var(--surface)",
     "foreground": "var(--on-surface-variant)",
