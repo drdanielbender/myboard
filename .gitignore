@@ -68,3 +68,8 @@ target/
 
 # Local Myboard notes
 TASKS.md
+
+# Astro Starlight documentation site
+website/node_modules/
+website/dist/
+website/.astro/

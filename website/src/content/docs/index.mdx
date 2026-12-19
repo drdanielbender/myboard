@@ -1,0 +1,59 @@
+---
+title: Myboard
+description: Strictly offline, bilingual (German + English) Android keyboard with on-device transformer predictions and voice transcription.
+template: splash
+hero:
+  title: Myboard
+  tagline: A strictly offline, bilingual (German + English) Android keyboard with on-device transformer word prediction, spatial typo correction, and local voice transcription.
+  image:
+    file: ../../assets/myboard-icon.png
+    alt: Myboard app icon
+  actions:
+    - text: Get Started
+      link: /guides/getting-started/
+      icon: right-arrow
+    - text: Architecture & Internals
+      link: /reference/architecture-overview/
+      icon: open-book
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<div class="badge-row">
+  <span class="meta-badge">100% Offline (No INTERNET Permission)</span>
+  <span class="meta-badge">Bilingual DE + EN</span>
+  <span class="meta-badge">On-Device llama.cpp + sherpa-onnx</span>
+  <span class="meta-badge">FlorisBoard keyboard3 Fork (5e84280e)</span>
+  <span class="meta-badge">Apache-2.0</span>
+</div>
+
+## What Makes Myboard Different
+
+<CardGrid stagger>
+  <Card title="Simultaneous German + English" icon="translate">
+    Type in German, English, or mixed bilingual sentences on a single QWERTZ/QWERTY layout without manually toggling languages. A rolling 20-word detector adapts noun capitalization and ranking automatically.
+  </Card>
+  <Card title="Two-Stage Hybrid Predictions" icon="rocket">
+    A 253k-entry flat-array binary trie corrects typos, missing umlauts, German compounds, and borderline thumb taps in under 2 ms, while an optional process-isolated GGUF transformer (<code>llama.cpp</code>) reranks candidates, predicts next words, and catches contextual real-word errors.
+  </Card>
+  <Card title="On-Device Voice Transcription" icon="microphone">
+    Local speech-to-text powered by <code>sherpa-onnx</code> and Silero VAD—supporting 4-bit Parakeet Ultra (DE + EN + 23 languages) with zero-wait cold start, a compact dot-matrix sine visualizer, and multi-step undo.
+  </Card>
+  <Card title="Strict Offline & Privacy Invariants" icon="approve-check-circle">
+    <code>android.permission.INTERNET</code> is explicitly stripped from the manifest at build time. Password fields and Incognito mode disable predictions, flush the LLM KV cache, wipe RAM-only tap coordinates, and block voice capture.
+  </Card>
+  <Card title="Opt-In Personal Learned Dictionary" icon="open-book">
+    Optionally save custom words immediately via the Smartbar <code>keep</code> chip or after deliberate reuse across 2+ sessions, block unwanted suggestions on long-press, and inspect or export your list as offline TSV.
+  </Card>
+  <Card title="Built for 4 GB RAM & E Ink Devices" icon="laptop">
+    Both native ML runtimes run inside an isolated <code>:ml</code> process with automatic RAM residency management, idle unloading, debounced inference, top-3 Smartbar diff suppression, and low-refresh E Ink presets.
+  </Card>
+</CardGrid>
+
+## Documentation Map
+
+- **New to Myboard?** Start with [Getting Started](/guides/getting-started/) and [Word Predictions & Autocorrect](/guides/word-predictions-and-correction/).
+- **Setting up AI models?** Follow the offline download and import steps in [Word Predictions](/guides/word-predictions-and-correction/#optional-on-device-llm-stage-2) and [On-Device Voice Transcription](/guides/voice-transcription/).
+- **Curious about our FlorisBoard base?** Read [Origin & Upstream FlorisBoard](/reference/origin-and-upstream/) for the exact upstream commit (`5e84280e`), version (`0.6.0-alpha02`), and fork-isolation rules.
+- **Building from source?** Jump to [Building, Testing & Contributing](/reference/building-and-testing/).

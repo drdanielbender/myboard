@@ -90,6 +90,7 @@ Isolated `keyboard3` improvements tracked in [UPSTREAM_PATCHES.md](UPSTREAM_PATC
 | `:lib:myboard-asr` | `sherpa-onnx` + Silero VAD runtime, bundle layout inspector, and isolated `:ml` AIDL service (`MyboardAsrService`) |
 | [docs/word-prediction-and-correction.md](docs/word-prediction-and-correction.md) | Detailed technical specification of the hybrid prediction & contextual correction pipeline |
 | [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md) | Registry of all temporary `// MYBOARD-TEMP:` patches and permanent fork touchpoints for upstream merges |
+| `website/` | Astro + Starlight static HTML documentation site (`npm --prefix website run build`) covering user guides, architecture, and upstream provenance |
 
 ---
 
