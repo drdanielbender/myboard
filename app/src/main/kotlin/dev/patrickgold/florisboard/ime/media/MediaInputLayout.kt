@@ -21,40 +21,37 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import dev.patrickgold.florisboard.app.FlorisPreferenceStore
+import de.teamknowledge.myboard.emoji.MyboardEmojiSearchLayout
+import de.teamknowledge.myboard.emoji.MyboardEmojiSearchTriggerButton
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
 import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
+import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
 import dev.patrickgold.florisboard.ime.keyboard3.ui.ImeKeyButton
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiData
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiPaletteView
-import dev.patrickgold.florisboard.ime.media.emoji.EmojiSearchLayout
 import dev.patrickgold.florisboard.ime.theme.FlorisImeUi
-import dev.patrickgold.jetpref.datastore.model.collectAsState
-import org.florisboard.lib.snygg.ui.SnyggButton
+import kotlinx.coroutines.launch
 import org.florisboard.lib.snygg.ui.SnyggColumn
-import org.florisboard.lib.snygg.ui.SnyggIcon
 import org.florisboard.lib.snygg.ui.SnyggRow
-import org.florisboard.lib.snygg.ui.SnyggText
 
 @SuppressLint("MutableCollectionMutableState")
 @Composable
 fun MediaInputLayout(
     modifier: Modifier = Modifier,
 ) {
-    val prefs by FlorisPreferenceStore
     val context = LocalContext.current
+    val imeController = LocalImeController.current
+    val scope = rememberCoroutineScope()
 
     var emojiLayoutDataMap by remember { mutableStateOf(EmojiData.Fallback) }
     LaunchedEffect(Unit) {
@@ -63,7 +60,19 @@ fun MediaInputLayout(
 
     var isEmojiSearch by remember { mutableStateOf(false) }
     if (isEmojiSearch) {
-        EmojiSearchLayout()
+        // MYBOARD-TEMP: Delegate to Myboard's offline bilingual DE/EN emoji search until upstream
+        // FlorisBoard ships its native keyboard3 emoji search PR.
+        MyboardEmojiSearchLayout(
+            onBackToPalette = { isEmojiSearch = false },
+            onExitToText = {
+                isEmojiSearch = false
+                scope.launch {
+                    imeController.updateState {
+                        emitDescriptor(ImeActions.ShowTextPanel)
+                    }
+                }
+            },
+        )
     } else {
         SnyggColumn(
             elementName = FlorisImeUi.Media.elementName,
@@ -87,23 +96,11 @@ fun MediaInputLayout(
                     modifier = Modifier.fillMaxHeight(),
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                // TODO no feature gate once emoji search PR is implemented!
-                val experimentalEmojiSearch by prefs.emoji.experimentalEmojiSearchEnabled.collectAsState()
-                if (experimentalEmojiSearch) {
-                    SnyggButton(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .align(Alignment.CenterVertically),
-                        onClick = { isEmojiSearch = true },
-                    ) {
-                        SnyggIcon(
-                            imageVector = Icons.Default.Search,
-                        )
-                        SnyggText(
-                            text = "Search",
-                        )
-                    }
-                }
+                // MYBOARD-TEMP: Always expose Myboard's bilingual emoji search in MediaBottomRow.
+                MyboardEmojiSearchTriggerButton(
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                    onClick = { isEmojiSearch = true },
+                )
                 Spacer(modifier = Modifier.weight(1f))
                 ImeKeyButton(
                     elementName = FlorisImeUi.MediaBottomRowButton.elementName,

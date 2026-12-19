@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="myboard__emoji_search__button">Search</string>
+    <string name="myboard__emoji_search__placeholder">Search emojis…</string>
+    <string name="myboard__emoji_search__no_results">No matching emojis</string>
+    <string name="myboard__emoji_search__back_desc">Back to emoji picker</string>
+    <string name="myboard__emoji_search__clear_desc">Clear search</string>
+    <string name="myboard__emoji_search__keyboard_label">ABC</string>
+    <string name="myboard__emoji_search__keyboard_desc">Return to text keyboard</string>
+</resources>

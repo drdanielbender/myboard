@@ -77,6 +77,7 @@ Running a ~250 MB GGUF LLM and a ~350 MB ASR model simultaneously can exceed mem
 | :--- | :--- |
 | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/` | `CompactWordTrie`, `BilingualDictionaryEngine`, `GermanCompoundSplitter`, `GermanFolding`, `KeyProximity`, `SpatialTouchTrace`, `PersonalLexicon`, `PersonalLexiconStore`, `SentenceLanguageDetector`, `MyboardTransformerSuggestionProvider`, `AutoCommitRevertTracker`, `MyboardPrivacyGate`, `MyboardTextContext`, `MyboardModelRepository`, `SmartbarSwitchPolicy` |
 | `app/src/main/kotlin/de/teamknowledge/myboard/ime/` | Isolated `keyboard3` helpers: `SpacebarSwipeHandler`, `MinimalTextEdit`, `BackspaceContextHelper`, `LongPressPopupAugmenter`, `ShiftLongPressHandler`, `BackspaceSyncGuard`, `TouchGeometryExtractor` |
+| `app/src/main/kotlin/de/teamknowledge/myboard/emoji/` | Offline bilingual (DE + EN) emoji search: `MyboardEmojiSearchIndex`, `MyboardEmojiSearchQueryState`, `MyboardEmojiSearchLayout` |
 | `app/src/main/kotlin/de/teamknowledge/myboard/voice/` | `MyboardVoiceController`, `MyboardAudioRecorder`, `VoiceTextFormatter`, `MyboardVoiceSmartbar`, `MyboardAsrModelRepository`, `visualizer/` (dot-matrix sine engine & E Ink frame pacing) |
 | `app/src/main/kotlin/de/teamknowledge/myboard/ml/` | `MyboardMlResidencyCoordinator`, `ModelImportProgress` |
 | `app/src/main/kotlin/de/teamknowledge/myboard/settings/` | `MyboardAiPrefs`, `MyboardAiSettingsScreen`, `MyboardLearnedWordsScreen`, `MyboardVoiceSettingsScreen`, `MyboardModelIntegrationComponents` |

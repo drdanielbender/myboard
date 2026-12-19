@@ -28,6 +28,12 @@ If you collapse the Smartbar quick-action icons, Myboard remembers your choice a
 ### Neutral Enter Key Styling
 All bundled day, night, and pure-night themes (bordered and borderless) use neutral key styling for the **Enter** key without bright accent overrides—giving a cleaner, distraction-free look on both OLED and E Ink screens.
 
+### Offline Bilingual Emoji Search (`W11`)
+Tap **Search** (**Suchen**) in the bottom row of the emoji picker to search emojis live using your full QWERTZ/QWERTY keyboard without leaving the current app or disturbing its text focus:
+- **Simultaneous German + English**: Searches bundled CLDR v48 emoji names and keywords in both German and English (plus any active subtype locale), with German umlaut/eszett folding (`lächeln` / `laecheln` / `lacheln`, `Fußball` / `fussball`, `Schweiß` / `schweiss`).
+- **Smart ranking**: Supports multi-word queries (`rotes herz`, `thumbs up`, `heart fire`), exact/prefix/substring ranking, 1-edit typo tolerance (for words of 4+ characters), and subtle tie-breaking boosts for pinned and recently used emojis.
+- **Full ergonomics**: Supports tap-to-place cursor and spacebar cursor swipe inside the search bar, long-press skin-tone variation popups on search results, 1-tap `ABC` return directly to the text keyboard, and ephemeral RAM-only query state (history updates are suppressed in password/incognito sessions).
+
 ---
 
 ## Reliability Fixes in Everyday Apps

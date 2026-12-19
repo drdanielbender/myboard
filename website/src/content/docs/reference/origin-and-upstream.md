@@ -36,7 +36,7 @@ Because upstream FlorisBoard `main` is actively evolving `keyboard3`, Myboard fo
 
 ---
 
-## Registry of Temporary `keyboard3` Patches (`W1`–`W10`)
+## Registry of Temporary `keyboard3` Patches (`W1`–`W11`)
 
 Every temporary workaround in upstream FlorisBoard files is tracked for clean retirement once upstream implements the equivalent feature:
 
@@ -52,6 +52,7 @@ Every temporary workaround in upstream FlorisBoard files is tracked for clean re
 | **W8** | Long-press Shift for Caps Lock & Shift corner hint | `PointerTracker.kt`, `ImeController.kt`, `TouchModel.kt`, `ImeKeyboardBox.kt` |
 | **W9** | Inline-autocomplete Backspace reconciliation & atomic selection sync (Firefox / Chromium URL bars) | `ImeController.kt`, `ImeEditor.kt` |
 | **W10** | RAM-only spatial touch-coordinate tap trace capture before `emit()` | `PointerTracker.kt`, `ImeController.kt` |
+| **W11** | Offline bilingual (DE + EN) Emoji Search in `MediaInputLayout` with non-focus-stealing `EmitInterceptor` input | `MediaInputLayout.kt` |
 
 ## Permanent Fork Touchpoints
 
