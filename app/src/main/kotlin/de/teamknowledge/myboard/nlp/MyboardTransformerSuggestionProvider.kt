@@ -411,9 +411,18 @@ class MyboardTransformerSuggestionProvider(
         configProvider = configProvider,
         dictionaryLoader = {
             withContext(Dispatchers.IO) {
-                val deStream = openAssetWithFallback(context, ASSET_DE_DICT, ASSET_DE_DICT_PLAIN)
-                val enStream = openAssetWithFallback(context, ASSET_EN_DICT, ASSET_EN_DICT_PLAIN)
-                BilingualDictionaryEngine.fromGzipTsvStreams(deStream, enStream)
+                val binStream = openAssetWithFallback(context, ASSET_BINARY_TRIE, ASSET_BINARY_TRIE_PLAIN)
+                if (binStream != null) {
+                    runCatching {
+                        binStream.use { BilingualDictionaryEngine.fromBinaryStream(it) }
+                    }.getOrNull()
+                } else {
+                    null
+                } ?: run {
+                    val deStream = openAssetWithFallback(context, ASSET_DE_DICT, ASSET_DE_DICT_PLAIN)
+                    val enStream = openAssetWithFallback(context, ASSET_EN_DICT, ASSET_EN_DICT_PLAIN)
+                    BilingualDictionaryEngine.fromGzipTsvStreams(deStream, enStream)
+                }
             }
         },
         onRefinedCandidates = onRefinedCandidates,
@@ -613,6 +622,7 @@ class MyboardTransformerSuggestionProvider(
                         dictCandidates = baseDictSlice,
                         llmPrefixWords = llmPrefixWords,
                         dict = dict,
+                        layout = layout,
                         allowPossiblyOffensive = allowPossiblyOffensive,
                         sentenceStart = parsed.isSentenceStart,
                     )
@@ -758,6 +768,7 @@ class MyboardTransformerSuggestionProvider(
         dictCandidates: List<BilingualDictionaryEngine.DictCandidate>,
         llmPrefixWords: List<de.teamknowledge.myboard.llm.NextWordPrediction>,
         dict: BilingualDictionaryEngine?,
+        layout: KeyProximity.Layout,
         allowPossiblyOffensive: Boolean,
         sentenceStart: Boolean,
     ): List<BilingualDictionaryEngine.DictCandidate> {
@@ -768,19 +779,45 @@ class MyboardTransformerSuggestionProvider(
             merged.add(dc)
             seenLower.add(dc.word.lowercase())
         }
+        val typedLower = typedWord.lowercase()
+        val typedStripped = GermanFolding.stripUmlauts(typedLower)
         for (pred in llmPrefixWords) {
             if (!allowPossiblyOffensive && !isWordAllowed(dict, pred.word)) continue
             val display = GermanFolding.applyCaseStyle(typedWord, pred.word, sentenceStart)
-            if (!seenLower.add(display.lowercase())) continue
+            val displayLower = display.lowercase()
+            if (!seenLower.add(displayLower)) continue
             val dictFreq = dict?.getFrequency(display) ?: 0.5
+            val displayStripped = GermanFolding.stripUmlauts(displayLower)
+            val isStrictPrefix = displayStripped.startsWith(typedStripped) &&
+                displayStripped.length > typedStripped.length
+            val isExact = display == typedWord
+            val actualEditCost = if (isExact) {
+                0.0
+            } else if (isStrictPrefix) {
+                0.30
+            } else {
+                val dist = KeyProximity.weightedDamerauLevenshtein(
+                    a = typedLower,
+                    b = displayLower,
+                    layout = layout,
+                    maxCost = 1.40,
+                )
+                if (dist.isInfinite()) 0.85 else dist
+            }
+            val isTypoRescue = !isExact && !isStrictPrefix && actualEditCost <= 0.80
+            val baseConfidence = if (isTypoRescue) {
+                (0.60 + pred.probability.toDouble().coerceIn(0.0, 0.35) - 0.15 * actualEditCost).coerceIn(0.35, 0.90)
+            } else {
+                (0.45 + pred.probability.toDouble().coerceIn(0.0, 0.45)).coerceIn(0.35, 0.85)
+            }
             merged.add(
                 BilingualDictionaryEngine.DictCandidate(
                     word = display,
                     score = (0.45 + dictFreq * 0.25).coerceIn(0.35, 0.72),
-                    confidence = (0.45 + pred.probability.toDouble().coerceIn(0.0, 0.45)).coerceIn(0.35, 0.85),
-                    editCost = 0.30,
-                    isExact = display == typedWord,
-                    isPrefix = !display.equals(typedWord, ignoreCase = true),
+                    confidence = baseConfidence,
+                    editCost = actualEditCost,
+                    isExact = isExact,
+                    isPrefix = isStrictPrefix,
                     isAutoCommitCandidate = false,
                     deFreq = (dictFreq * 255).toInt(),
                     enFreq = (dictFreq * 255).toInt(),
@@ -835,6 +872,8 @@ class MyboardTransformerSuggestionProvider(
 
     companion object {
         const val ProviderId = "de.teamknowledge.myboard.nlp.transformer"
+        const val ASSET_BINARY_TRIE = "myboard/dict/bilingual_dict.bin.gz"
+        const val ASSET_BINARY_TRIE_PLAIN = "myboard/dict/bilingual_dict.bin"
         const val ASSET_DE_DICT = "myboard/dict/de_freq.tsv.gz"
         const val ASSET_DE_DICT_PLAIN = "myboard/dict/de_freq.tsv"
         const val ASSET_EN_DICT = "myboard/dict/en_freq.tsv.gz"

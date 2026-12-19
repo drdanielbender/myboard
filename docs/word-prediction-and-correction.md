@@ -45,7 +45,7 @@ flowchart TD
 
 ## 3. Stage 1: Fast Bilingual Dictionary & Physical Typo Engine
 
-Stage 1 runs in-process in `BilingualDictionaryEngine` using bundled gzipped German and English frequency lists (AOSP 0–255 scale, ~15–20 MB heap).
+Stage 1 runs in-process in `BilingualDictionaryEngine`, backed by a precompiled flat-array `CompactWordTrie` (`bilingual_dict.bin.gz`, ~253k merged German + English entries blended from Leipzig Corpora, OpenSubtitles FrequencyWords, and AOSP LatinIME, ~12 MB JVM heap, ~38 ms cold load).
 
 ### 3.1 Context Extraction & Sentence Language Bias
 
@@ -72,8 +72,9 @@ For any alphabetic `currentWord` (numbers, URLs, and emails are skipped), `Bilin
 | **1-edit insertion / deletion** | `vieleicht` → `vielleicht`, `hauss` → `Haus` | `0.65` |
 | **1-edit diagonal key substitution** (dist ≤ 1.75) | Diagonal neighbors on QWERTZ/QWERTY | `0.72` |
 | **1-edit distant key substitution** (dist > 1.75) | Distant keys | `1.00` |
-| **Prefix completions** (binary search on sorted keys) | `wahrsc` → `wahrscheinlich` | `0.08–0.72` |
-| **Banded 2-edit fallback** (top 12,000 words when <3 non-prefix hits) | Weighted Damerau-Levenshtein ≤ `1.65` | `≤ 1.65` |
+| **Full-vocab weighted Trie fuzzy search** (`CompactWordTrie.searchFuzzy`) | 1-edit & 2-edit slips anywhere in the word (`frklappt` → `geklappt`, `ublivh` → `üblich`, `Dankr` → `Danke`) in umlaut-stripped space | `≤ 1.45` |
+| **Max-freq guided umlaut-tolerant prefix completions** (`CompactWordTrie.collectTopPrefixes`) | `wahrsc` → `wahrscheinlich`, `ubrig` → `übrigens`, `Platzch` → `Plätzchen` | `0.08–0.72` |
+| **German compound splitter fallback** (`GermanCompoundSplitter`) | Unseen compounds & 1-part compound typos with *Fugenlaute* (`Streitgesprach` → `Streitgespräch`, `Tgerapieplatz` → `Therapieplatz`) | `≤ 1.37` |
 
 `KeyProximity` uses physical 2D key coordinates for both **QWERTZ** (default German bilingual layout) and **QWERTY** (English layout).
 
@@ -103,7 +104,7 @@ In `myboard_llm_jni.cpp`, the engine maintains the exact token sequence currentl
 Before scoring, Myboard enriches the dictionary candidate pool in two ways:
 
 1. **Close-neighbor preservation (`selectRerankSlice`)**: Up to 10 dictionary candidates are selected for `:ml` scoring, explicitly reserving slots for the **exact typed word** and up to **4 close non-prefix physical-typo neighbors** (`editCost <= 0.55`). This ensures that prefix-heavy words (like German `mit`, which has many high-frequency prefixes such as `Mitte`, `Mittel`, `Mittag`, `Mitarbeiter`) do not crowd out critical 1-key-slip neighbors like `mir`.
-2. **LLM prefix injection (`nativePredictPrefixWords`)**: The native engine scans the top-512 next-token logits for tokens matching `currentWord` as a case-insensitive prefix (with up to 2 subword continuation steps). Contextually important words outside the raw unigram top-N (e.g., `"I have been thinking about ha"` → `"having"`) are merged into the pool (up to 14 total candidates).
+2. **LLM prefix & fuzzy logit rescue (`nativePredictPrefixWords`)**: The native engine scans the top-1024 next-token logits using umlaut-stripped case-insensitive prefix matching (plus a zero-extra-forward-pass 1-edit fuzzy fallback for words of length ≥ 4 when exact prefix hits are sparse, with up to 2 subword continuation steps). Contextually important words outside the dictionary or with typos (e.g., `"I have been thinking about ha"` → `"having"`, or OOV 1-edit typos) are merged into the pool (up to 14 total candidates).
 
 All merged candidates are then scored together via `nativeScoreCandidates(precedingContext, candidates)`.
 
@@ -210,7 +211,10 @@ After `"now I want "`, a left-to-right causal LM often gives `"the"` (as in `"no
 | :--- | :--- | :--- |
 | Text & edit planner | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/MyboardTextContext.kt` | Cursor parsing, 384-char context window, smart-space replacement plans |
 | Language bias detector | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/SentenceLanguageDetector.kt` | Rolling 20-word DE/EN/BOTH sentence language detection |
-| Bilingual dictionary | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/BilingualDictionaryEngine.kt` | Simultaneous DE+EN lookup, umlaut/case folding, 1-edit & 2-edit search, prefixes |
+| Bilingual dictionary | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/BilingualDictionaryEngine.kt` | Simultaneous DE+EN lookup, umlaut/digraph folding, length-normalized confidence, compound fallback |
+| Compact word trie | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/CompactWordTrie.kt` | Precompiled MBT1 flat-array trie, max-freq prefix search, keyboard-weighted A* fuzzy search |
+| German compound splitter | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/GermanCompoundSplitter.kt` | Productive German compound decompounding with *Fugenlaute* and 1-part typo reconstruction |
+| Offline dict builder | `utils/build_myboard_dict.py` | Reproducible Leipzig + OpenSubtitles + AOSP dictionary blender & MBT1 binary trie compiler |
 | Keyboard proximity | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/KeyProximity.kt` | QWERTZ/QWERTY key coordinates & weighted Damerau-Levenshtein costs |
 | German orthography | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/GermanFolding.kt` | Digraph folding, diacritic stripping, case-style preservation |
 | Hybrid provider & fusion | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/MyboardTransformerSuggestionProvider.kt` | Two-stage orchestration, `CandidateScoreFusion`, Bayesian real-word override, E Ink diff |

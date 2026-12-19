@@ -43,7 +43,7 @@ constexpr int32_t kMinCtx = 64;
 constexpr int32_t kMaxCtx = 1024;
 constexpr int32_t kReserveTailTokens = 24;
 constexpr int32_t kTopKNextTokens = 32;
-constexpr int32_t kTopKPrefixScan = 512;
+constexpr int32_t kTopKPrefixScan = 1024;
 constexpr int32_t kMaxCandidateTokens = 8;
 constexpr int64_t kSoftDeadlineMs = 115;
 
@@ -337,6 +337,131 @@ std::string to_ascii_lower_key(const std::string & s) {
     return out;
 }
 
+// Lowercases ASCII and folds UTF-8 German umlauts/eszett and common Latin accents to base ASCII
+// letters so prefix & 1-edit fuzzy logit matching aligns with `GermanFolding.stripUmlauts`.
+std::string to_umlaut_stripped_lower_key(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            if (c >= 'A' && c <= 'Z') {
+                out.push_back(static_cast<char>(c - 'A' + 'a'));
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        } else if (c == 0xC3 && i + 1 < s.size()) {
+            unsigned char b2 = static_cast<unsigned char>(s[i + 1]);
+            ++i;
+            switch (b2) {
+                // Ä, Á, À, Â, Ã, Å, ä, á, à, â, ã, å
+                case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85:
+                case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5:
+                    out.push_back('a');
+                    break;
+                // Ö, Ó, Ò, Ô, Õ, ö, ó, ò, ô, õ
+                case 0x92: case 0x93: case 0x94: case 0x95: case 0x96:
+                case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6:
+                    out.push_back('o');
+                    break;
+                // Ü, Ú, Ù, Û, ü, ú, ù, û
+                case 0x99: case 0x9A: case 0x9B: case 0x9C:
+                case 0xB9: case 0xBA: case 0xBB: case 0xBC:
+                    out.push_back('u');
+                    break;
+                // ß
+                case 0x9F:
+                    out.push_back('s');
+                    break;
+                // É, È, Ê, Ë, é, è, ê, ë
+                case 0x88: case 0x89: case 0x8A: case 0x8B:
+                case 0xA8: case 0xA9: case 0xAA: case 0xAB:
+                    out.push_back('e');
+                    break;
+                // Í, Ì, Î, Ï, í, ì, î, ï
+                case 0x8C: case 0x8D: case 0x8E: case 0x8F:
+                case 0xAC: case 0xAD: case 0xAE: case 0xAF:
+                    out.push_back('i');
+                    break;
+                // Ñ, ñ
+                case 0x91: case 0xB1:
+                    out.push_back('n');
+                    break;
+                // Ç, ç
+                case 0x87: case 0xA7:
+                    out.push_back('c');
+                    break;
+                // Ý, ý, ÿ
+                case 0x9D: case 0xBD: case 0xBF:
+                    out.push_back('y');
+                    break;
+                default:
+                    out.push_back(static_cast<char>(c));
+                    out.push_back(static_cast<char>(b2));
+                    break;
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+// Returns true if `a` and `b` are within Damerau-Levenshtein distance <= 1 (1 sub, transposition, ins, or del).
+bool is_within_one_edit(const std::string & a, const std::string & b) {
+    const size_t n = a.size();
+    const size_t m = b.size();
+    if (n == m) {
+        size_t i = 0;
+        while (i < n && a[i] == b[i]) ++i;
+        if (i == n) return true;
+        // 1 substitution
+        size_t j = i + 1;
+        while (j < n && a[j] == b[j]) ++j;
+        if (j == n) return true;
+        // 1 adjacent transposition
+        if (i + 1 < n && a[i] == b[i + 1] && a[i + 1] == b[i]) {
+            size_t k = i + 2;
+            while (k < n && a[k] == b[k]) ++k;
+            return k == n;
+        }
+        return false;
+    }
+    if (n + 1 == m) {
+        size_t i = 0;
+        while (i < n && a[i] == b[i]) ++i;
+        while (i < n && a[i] == b[i + 1]) ++i;
+        return i == n;
+    }
+    if (m + 1 == n) {
+        size_t i = 0;
+        while (i < m && a[i] == b[i]) ++i;
+        while (i < m && a[i + 1] == b[i]) ++i;
+        return i == m;
+    }
+    return false;
+}
+
+// True if `query` (len >= 4) is within 1 edit of `cand` or of a matching-length prefix of `cand`.
+bool matches_fuzzy_prefix_one_edit(const std::string & query, const std::string & cand) {
+    const size_t qlen = query.size();
+    const size_t clen = cand.size();
+    if (qlen < 4 || clen + 1 < qlen) return false;
+    // Compare against full candidate if lengths are within 1
+    if (clen <= qlen + 1 && is_within_one_edit(query, cand)) {
+        return true;
+    }
+    // Compare against same-length prefix of longer candidate (e.g., `geszrah` -> `gestrahlt`)
+    if (clen > qlen && is_within_one_edit(query, cand.substr(0, qlen))) {
+        return true;
+    }
+    // Compare against (qlen - 1) prefix (extra char typed in prefix)
+    if (clen >= qlen - 1 && qlen >= 5 && is_within_one_edit(query, cand.substr(0, qlen - 1))) {
+        return true;
+    }
+    return false;
+}
+
 double compute_log_sum_exp(const float * logits, int32_t n) {
     float max_v = logits[0];
     for (int32_t i = 1; i < n; ++i) {
@@ -354,12 +479,9 @@ std::vector<std::pair<llama_token, float>> top_k_probs(const float * logits, int
     const int32_t actual_k = std::min(n, k);
     std::vector<int32_t> indices(static_cast<size_t>(n));
     std::iota(indices.begin(), indices.end(), 0);
-    std::partial_sort(
-        indices.begin(),
-        indices.begin() + actual_k,
-        indices.end(),
-        [logits](int32_t a, int32_t b) { return logits[a] > logits[b]; }
-    );
+    auto cmp = [logits](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+    std::nth_element(indices.begin(), indices.begin() + actual_k, indices.end(), cmp);
+    std::sort(indices.begin(), indices.begin() + actual_k, cmp);
 
     const double lse = compute_log_sum_exp(logits, n);
     std::vector<std::pair<llama_token, float>> out;
@@ -660,7 +782,7 @@ Java_de_teamknowledge_myboard_llm_MyboardLlmNative_nativePredictPrefixWords(
     if (prefix_raw.empty()) {
         return env->NewObjectArray(0, string_class, nullptr);
     }
-    const std::string prefix_lower = to_ascii_lower_key(prefix_raw);
+    const std::string prefix_stripped = to_umlaut_stripped_lower_key(prefix_raw);
 
     const auto start_tp = Clock::now();
     std::string context = jstring_to_utf8(env, jContextBeforeWordUtf8);
@@ -691,27 +813,7 @@ Java_de_teamknowledge_myboard_llm_MyboardLlmNative_nativePredictPrefixWords(
     std::unordered_set<std::string> seen_lower;
     int32_t extended_count = 0;
 
-    for (const auto & [tok, prob] : top_scan) {
-        if (static_cast<int32_t>(results.size()) >= clamped_max_words) break;
-        if (llama_vocab_is_eog(g_engine.vocab, tok)) continue;
-        if (prob < 0.0005f) break;
-
-        std::string piece = token_to_piece_locked(tok);
-        if (piece.empty()) continue;
-
-        bool starts_with_space = is_ascii_space_or_newline(static_cast<unsigned char>(piece[0]));
-        if (expect_leading_space && !starts_with_space) continue;
-        if (piece.find('\n') != std::string::npos || piece.find('\r') != std::string::npos) continue;
-
-        std::string word = strip_leading_spaces(piece);
-        if (!is_word_byte_or_utf8_letter(word)) continue;
-
-        std::string word_lower = to_ascii_lower_key(word);
-        if (word_lower.size() < prefix_lower.size() ||
-            word_lower.compare(0, prefix_lower.size(), prefix_lower) != 0) {
-            continue;
-        }
-
+    auto try_emit_token = [&](llama_token tok, float prob, std::string word) {
         float combined_prob = prob;
         if (clamped_subwords > 1 && extended_count < 3 && (base_len + static_cast<size_t>(clamped_subwords) < static_cast<size_t>(g_engine.n_ctx))) {
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_tp).count();
@@ -750,6 +852,55 @@ Java_de_teamknowledge_myboard_llm_MyboardLlmNative_nativePredictPrefixWords(
         std::string final_lower = to_ascii_lower_key(word);
         if (seen_lower.insert(final_lower).second) {
             results.push_back({std::move(word), combined_prob});
+        }
+    };
+
+    // Pass 1: Exact umlaut-stripped prefix matches (also catches `ubrig` -> `übrigens`, `Platzch` -> `Plätzchen`)
+    for (const auto & [tok, prob] : top_scan) {
+        if (static_cast<int32_t>(results.size()) >= clamped_max_words) break;
+        if (llama_vocab_is_eog(g_engine.vocab, tok)) continue;
+        if (prob < 0.0005f) break;
+
+        std::string piece = token_to_piece_locked(tok);
+        if (piece.empty()) continue;
+
+        bool starts_with_space = is_ascii_space_or_newline(static_cast<unsigned char>(piece[0]));
+        if (expect_leading_space && !starts_with_space) continue;
+        if (piece.find('\n') != std::string::npos || piece.find('\r') != std::string::npos) continue;
+
+        std::string word = strip_leading_spaces(piece);
+        if (!is_word_byte_or_utf8_letter(word)) continue;
+
+        std::string word_stripped = to_umlaut_stripped_lower_key(word);
+        if (word_stripped.size() < prefix_stripped.size() ||
+            word_stripped.compare(0, prefix_stripped.size(), prefix_stripped) != 0) {
+            continue;
+        }
+        try_emit_token(tok, prob, std::move(word));
+    }
+
+    // Pass 2: 1-edit fuzzy logit rescue (zero extra forward passes) when exact prefix matches are sparse
+    if (static_cast<int32_t>(results.size()) < clamped_max_words && prefix_stripped.size() >= 4) {
+        for (const auto & [tok, prob] : top_scan) {
+            if (static_cast<int32_t>(results.size()) >= clamped_max_words) break;
+            if (llama_vocab_is_eog(g_engine.vocab, tok)) continue;
+            if (prob < 0.0002f) break;
+
+            std::string piece = token_to_piece_locked(tok);
+            if (piece.empty()) continue;
+
+            bool starts_with_space = is_ascii_space_or_newline(static_cast<unsigned char>(piece[0]));
+            if (expect_leading_space && !starts_with_space) continue;
+            if (piece.find('\n') != std::string::npos || piece.find('\r') != std::string::npos) continue;
+
+            std::string word = strip_leading_spaces(piece);
+            if (!is_word_byte_or_utf8_letter(word)) continue;
+
+            std::string word_stripped = to_umlaut_stripped_lower_key(word);
+            if (!matches_fuzzy_prefix_one_edit(prefix_stripped, word_stripped)) {
+                continue;
+            }
+            try_emit_token(tok, prob, std::move(word));
         }
     }
 

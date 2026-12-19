@@ -176,4 +176,102 @@ class BilingualDictionaryEngineTest : FunSpec({
         SentenceLanguageDetector.detect("Das ist der erste Satz. ", fullEngine) shouldBe LanguageBias.DE
         SentenceLanguageDetector.detect("Das ist ein kurzer Satz.\n", fullEngine) shouldBe LanguageBias.DE
     }
+
+    test("unseen German compounds and compound typos are reconstructed via GermanCompoundSplitter") {
+        val compoundDict = BilingualDictionaryEngine.fromTsvLines(
+            deLines = listOf(
+                "Streit\t130",
+                "Gespräch\t135",
+                "Therapie\t125",
+                "Platz\t155",
+                "Urlaub\t138",
+                "Antrag\t128",
+                "Kaffee\t140",
+                "Tasse\t115",
+            ),
+            enLines = emptyList(),
+        )
+        // None of these compounds exist in `compoundDict`, yet all should be reconstructed cleanly
+        compoundDict.isValidWord("Streitgespräch").shouldBeFalse()
+        compoundDict.suggest("Streitgesprach", languageBias = LanguageBias.DE).first().word shouldBe "Streitgespräch"
+        compoundDict.suggest("Tgerapieplatz", languageBias = LanguageBias.DE).first().word shouldBe "Therapieplatz"
+        compoundDict.suggest("Urlaunsantrag", languageBias = LanguageBias.DE).first().word shouldBe "Urlaubsantrag"
+        compoundDict.suggest("Kaffeetassee", languageBias = LanguageBias.DE).first().word shouldBe "Kaffeetasse"
+    }
+
+    test("precompiled MBT1 binary trie fixes all reported German typos, umlaut-initial words, and compounds quickly") {
+        val binFile = File("src/main/assets/myboard/dict/bilingual_dict.bin.gz")
+        binFile.isFile.shouldBeTrue()
+
+        val loadStartNs = System.nanoTime()
+        val engine = FileInputStream(binFile).use { BilingualDictionaryEngine.fromBinaryStream(it) }
+        val loadMs = (System.nanoTime() - loadStartNs) / 1_000_000.0
+        engine.size shouldBeGreaterThan 200_000
+        loadMs shouldBeLessThan 2_000.0
+
+        // Everyday lowercase umlaut-initial words must now be valid
+        for (w in listOf("üblich", "übrigens", "überhaupt", "überall", "ändern", "ähnlich", "öfter", "öffnen")) {
+            engine.isValidWord(w).shouldBeTrue()
+        }
+
+        // All 9 reported real-world typo examples must rank the expected word #1
+        val expectedFixes = listOf(
+            "Streitgesprach" to "Streitgespräch",
+            "Badehos" to "Badehose",
+            "Platzchen" to "Plätzchen",
+            "geszrahlt" to "gestrahlt",
+            "ublivh" to "üblich",
+            "Tgerapieplatz" to "Therapieplatz",
+            "ubrigens" to "übrigens",
+            "frklappt" to "geklappt",
+            "Dankr" to "Danke",
+        )
+        // Warm up JIT
+        for ((typed, _) in expectedFixes) {
+            engine.suggest(typed, languageBias = LanguageBias.DE)
+        }
+        val queryStartNs = System.nanoTime()
+        for ((typed, expected) in expectedFixes) {
+            val candidates = engine.suggest(typed, languageBias = LanguageBias.DE)
+            candidates.shouldNotBeEmpty()
+            val top = candidates.first()
+            top.word shouldBe expected
+            println(
+                "  $typed -> ${top.word} (conf=${"%.3f".format(top.confidence)}, cost=${"%.2f".format(top.editCost)}, " +
+                    "auto=${top.isAutoCommitCandidate}, next=${candidates.getOrNull(1)?.let { "${it.word}:${"%.3f".format(it.confidence)}" } ?: "none"})"
+            )
+        }
+        val avgQueryMs = (System.nanoTime() - queryStartNs) / (expectedFixes.size * 1_000_000.0)
+        println("MBT1 load=${"%.1f".format(loadMs)}ms, avg hard-typo query=${"%.2f".format(avgQueryMs)}ms, entries=${engine.size}")
+        avgQueryMs shouldBeLessThan 10.0
+
+        // All 9 reported typos must pass the full Space auto-commit gate (confidence >= 0.78 & margin >= 0.10)
+        val tracker = AutoCommitRevertTracker()
+        for ((typed, expected) in expectedFixes) {
+            val dictCands = engine.suggest(typed, languageBias = LanguageBias.DE)
+            val fused = CandidateScoreFusion.fuseMidWordCandidates(
+                typedWord = typed,
+                dictCandidates = dictCands,
+                lmLogProbs = null,
+                isTypedWordValidInDict = engine.isProtectedValidWord(typed, LanguageBias.DE),
+                sourceProvider = null,
+                maxCandidates = 5,
+            )
+            val chosen = tracker.selectAutoCommitCandidate(
+                typedWord = typed,
+                candidates = fused,
+                isTypedWordValidInDict = false,
+                autoCommitEnabled = true,
+                mode = AutoCommitMode.HIGH_CONFIDENCE_FIXES,
+            )
+            chosen?.text?.toString() shouldBe expected
+        }
+
+        // Umlaut-stripped prefix completions work (e.g. `ubrig` -> `übrigens`, `Platzch` -> `Plätzchen`)
+        engine.suggest("ubrig", languageBias = LanguageBias.DE).map { it.word } shouldContain "übrigens"
+        engine.suggest("Platzch", languageBias = LanguageBias.DE).map { it.word } shouldContain "Plätzchen"
+
+        // Combined ASCII digraph + 1-key slip works (`strassw` -> `Straße`)
+        engine.suggest("strassw", languageBias = LanguageBias.DE).first().word shouldBe "Straße"
+    }
 })

@@ -1091,4 +1091,46 @@ class MyboardTransformerSuggestionProviderTest : FunSpec({
         MyboardModelRepository.sanitizeFileName("../gemma 3 270m.gguf") shouldBe "gemma_3_270m.gguf"
         MyboardModelRepository.sanitizeFileName("my_model") shouldBe "my_model.gguf"
     }
+
+    test("Stage 2 fuzzy LLM logit rescue recovers OOV typo words as non-prefix auto-commit candidates") {
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val backend = FakeLlmBackend(
+                ready = true,
+                // Simulate Stage 2 fuzzy logit rescue returning "gestrahlt" for OOV "geszrahlt"
+                prefixWordsResult = listOf(NextWordPrediction("gestrahlt", 0.72f)),
+                scoreResult = floatArrayOf(-1.2f),
+            )
+            val refinedEmissions = mutableListOf<List<SuggestionCandidate>>()
+            val provider = MyboardTransformerSuggestionProvider(
+                llmBackend = backend,
+                configProvider = {
+                    MyboardAiRuntimeConfig(
+                        enabled = true,
+                        activeModelPath = "/fake/model.gguf",
+                        debounceMs = 80L,
+                    )
+                },
+                dictionaryLoader = { testDict }, // "gestrahlt" is NOT in testDict
+                onRefinedCandidates = { _, list -> refinedEmissions.add(list) },
+                ioDispatcher = dispatcher,
+            )
+
+            val immediate = provider.suggest(
+                subtype = Subtype.DEFAULT,
+                content = contentOf("Sie hat über das ganze Gesicht geszrahlt"),
+                maxCandidateCount = 5,
+                allowPossiblyOffensive = false,
+                isPrivateSession = false,
+            )
+            immediate.shouldBeEmpty()
+
+            advanceTimeBy(100L)
+            runCurrent()
+            refinedEmissions.size shouldBe 1
+            val rescued = refinedEmissions.first().first()
+            rescued.text.toString() shouldBe "gestrahlt"
+            rescued.isEligibleForAutoCommit.shouldBeTrue()
+        }
+    }
 })
