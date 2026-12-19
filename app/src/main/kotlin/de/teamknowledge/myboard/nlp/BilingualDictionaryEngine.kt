@@ -219,6 +219,7 @@ class BilingualDictionaryEngine private constructor(
         layout: KeyProximity.Layout = KeyProximity.Layout.QWERTZ,
         sentenceStart: Boolean = false,
         languageBias: LanguageBias = LanguageBias.BOTH,
+        touchTrace: WordTouchTrace? = null,
     ): List<DictCandidate> {
         if (typedWord.isEmpty() || maxCandidates <= 0) return emptyList()
         // Do not spell-correct numbers, URLs, emails, or pure punctuation
@@ -374,11 +375,13 @@ class BilingualDictionaryEngine private constructor(
         // 3. Full-vocabulary keyboard-proximity weighted best-first fuzzy search in umlaut-stripped space
         if (stripped.length in 2..MAX_EDIT_WORD_LEN) {
             val budget = fuzzyBudgetForLength(stripped.length)
+            val activeTrace = if (touchTrace != null && touchTrace.length == stripped.length) touchTrace else null
             trie.searchFuzzy(
                 strippedQuery = stripped,
                 layout = layout,
                 maxBudget = budget,
                 maxExpansions = CompactWordTrie.DEFAULT_MAX_EXPANSIONS,
+                touchTrace = activeTrace,
             ) { nodeIdx, approxStrippedCost ->
                 trie.forEachEntryAtNode(nodeIdx) { idx ->
                     if (!allowPossiblyOffensive && trie.isOffensiveAt(idx)) return@forEachEntryAtNode
@@ -402,6 +405,7 @@ class BilingualDictionaryEngine private constructor(
                             b = canonicalLower,
                             layout = layout,
                             maxCost = budget + 0.35,
+                            touchTrace = activeTrace,
                         )
                         if (d.isInfinite()) return@forEachEntryAtNode
                         d
@@ -412,7 +416,7 @@ class BilingualDictionaryEngine private constructor(
 
             // Personal learned & user-dictionary fuzzy typo search (`Mybaord` -> `Myboard`)
             if (overlay != null) {
-                for ((pe, cost) in overlay.searchFuzzy(lower, stripped, layout, budget)) {
+                for ((pe, cost) in overlay.searchFuzzy(lower, stripped, layout, budget, touchTrace = activeTrace)) {
                     val pf = pe.effectiveOverlayFreq()
                     considerRaw(
                         canonical = pe.word,

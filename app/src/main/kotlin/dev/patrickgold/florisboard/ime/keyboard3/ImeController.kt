@@ -31,6 +31,7 @@ import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
 import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
 import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
 import de.teamknowledge.myboard.nlp.MyboardTextContext
+import de.teamknowledge.myboard.nlp.SpatialKeyGeometry
 import de.teamknowledge.myboard.voice.MyboardVoiceBridge
 import dev.patrickgold.florisboard.FlorisImeService
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
@@ -242,6 +243,18 @@ class ImeController(
     }
 
     fun snapshotState(): ImeState = activeState.value
+
+    /** Records a single key tap's normalized coordinates into Myboard's RAM-only spatial trace. */
+    fun recordSpatialKeyTap(char: Char, normX: Float, normY: Float, geometry: SpatialKeyGeometry?) {
+        val snap = activeState.value
+        val isPriv = MyboardPrivacyGate.isPrivateOrSensitive(snap)
+        myboardSuggestionBridge?.onSpatialKeyTap(char, normX, normY, geometry, isPrivate = isPriv)
+    }
+
+    /** Clears Myboard's RAM-only spatial tap trace (e.g. on cursor jump or non-letter action). */
+    fun clearSpatialTrace() {
+        myboardSuggestionBridge?.clearSpatialTrace()
+    }
 
     // TODO evaluate if we can move to a clean coroutine-based approach in FlorisBoard
     //  for now this helper can be used to update the state from non-suspending contexts
@@ -503,6 +516,7 @@ class ImeController(
                 candidate = decision.candidate,
             )
             myboardSuggestionBridge?.notifyCandidateAccepted(decision.candidate, isPrivate = isPrivateSession)
+            myboardSuggestionBridge?.clearSpatialTrace()
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivate = false)
             return true
         }
@@ -517,6 +531,7 @@ class ImeController(
                 if (!state.editor.info.isRawInputEditor && !isPrivateSession) {
                     myboardSuggestionBridge?.onWordCommitted(state.content, isPrivate = false)
                 }
+                myboardSuggestionBridge?.clearSpatialTrace()
             }
             myboardSuggestionBridge?.clearPendingRevert()
             cancelPendingBackspaceSync()
@@ -669,11 +684,13 @@ class ImeController(
                                 isPrivate = isPrivateSession,
                             )
                         }
+                        myboardSuggestionBridge?.clearSpatialTrace()
                         myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
                         return
                     }
                 }
             }
+            myboardSuggestionBridge?.onSpatialBackspace()
             // MYBOARD-TEMP: Reconcile before backspace when k3lp thinks textBefore is empty or a
             // previous backspace was not confirmed by the editor (e.g. Firefox URL bar autocomplete).
             val previousPending = pendingBackspaceEdit
@@ -838,6 +855,7 @@ class ImeController(
             resetContent(plan.newSelection, plan.newSurroundingText)
             expectedSelectionTracker.push(state.content.selection)
             myboardSuggestionBridge?.notifyCandidateAccepted(candidate, isPrivate = isPrivateSession)
+            myboardSuggestionBridge?.clearSpatialTrace()
             myboardSuggestionBridge?.onContentChanged(state.content, isPrivateSession)
             return true
         }

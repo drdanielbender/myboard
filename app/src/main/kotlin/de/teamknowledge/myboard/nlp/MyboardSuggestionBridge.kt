@@ -62,6 +62,15 @@ interface MyboardSuggestionBridge {
 
     /** Records a deliberately committed verbatim word at a word boundary (when auto-commit did not replace it). */
     fun onWordCommitted(content: K3Content, isPrivate: Boolean) {}
+
+    /** Records a single key tap's normalized coordinates for spatial touch-coordinate decoding (RAM-only). */
+    fun onSpatialKeyTap(char: Char, normX: Float, normY: Float, geometry: SpatialKeyGeometry?, isPrivate: Boolean) {}
+
+    /** Pops the last recorded spatial key tap on backspace. */
+    fun onSpatialBackspace() {}
+
+    /** Clears the active word's RAM-only spatial tap trace (on Space, cursor move, completion, or privacy). */
+    fun clearSpatialTrace() {}
 }
 
 data class AutoCommitDecision(

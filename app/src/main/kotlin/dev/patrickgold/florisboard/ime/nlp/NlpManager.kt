@@ -33,6 +33,7 @@ import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
 import de.teamknowledge.myboard.nlp.CandidateScoreFusion
 import de.teamknowledge.myboard.nlp.MyboardAiRuntimeConfig
 import de.teamknowledge.myboard.nlp.PersonalLexiconStore
+import de.teamknowledge.myboard.nlp.SpatialKeyGeometry
 import de.teamknowledge.myboard.nlp.MyboardModelRepository
 import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
 import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
@@ -414,11 +415,36 @@ class NlpManager(context: Context) {
         }
 
         override fun onWordCommitted(content: K3Content, isPrivate: Boolean) {
+            myboardTransformerProvider.touchTraceBuffer.clear()
             if (isPrivate || isCurrentSessionPrivate()) return
             val parsed = MyboardTextContext.parse(content) ?: return
             if (parsed.currentWord.isNotEmpty() && !parsed.isCursorInsideWord) {
                 myboardTransformerProvider.recordVerbatimWordCommitted(parsed.currentWord, isPrivate = false)
             }
+        }
+
+        override fun onSpatialKeyTap(
+            char: Char,
+            normX: Float,
+            normY: Float,
+            geometry: SpatialKeyGeometry?,
+            isPrivate: Boolean,
+        ) {
+            myboardTransformerProvider.touchTraceBuffer.recordTap(
+                char = char,
+                normX = normX,
+                normY = normY,
+                geometry = geometry,
+                isPrivate = isPrivate || isCurrentSessionPrivate(),
+            )
+        }
+
+        override fun onSpatialBackspace() {
+            myboardTransformerProvider.touchTraceBuffer.recordBackspace()
+        }
+
+        override fun clearSpatialTrace() {
+            myboardTransformerProvider.touchTraceBuffer.clear()
         }
     }
 

@@ -224,12 +224,14 @@ class CompactWordTrie internal constructor(
         maxBudget: Double,
         maxExpansions: Int = DEFAULT_MAX_EXPANSIONS,
         minEffectiveCutoffWhenExactFound: Double = 0.70,
+        touchTrace: WordTouchTrace? = null,
         onTerminalNode: (nodeIdx: Int, strippedEditCost: Double) -> Unit,
     ) {
         if (nodeCount == 0 || strippedQuery.isEmpty()) return
         val qLen = strippedQuery.length
         if (qLen > MAX_QUERY_LEN) return
 
+        val activeTrace = if (touchTrace != null && touchTrace.length == qLen) touchTrace else null
         // Precompute query char codes and substitution cost table [qLen][ALPHABET_SIZE] in milli-units
         val qCodes = IntArray(qLen) { charToCode(strippedQuery[it]) }
         val subCostsMilli = Array(qLen) { pos ->
@@ -237,7 +239,11 @@ class CompactWordTrie internal constructor(
             IntArray(ALPHABET_SIZE) { code ->
                 val cCh = CODE_TO_CHAR[code]
                 if (cCh == qCh) 0
-                else (KeyProximity.substitutionCost(qCh, cCh, layout) * COST_SCALE).roundToInt()
+                else {
+                    val cost = activeTrace?.substitutionCost(pos, cCh, layout)
+                        ?: KeyProximity.substitutionCost(qCh, cCh, layout)
+                    (cost * COST_SCALE).roundToInt()
+                }
             }
         }
 

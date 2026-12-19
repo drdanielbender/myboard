@@ -40,6 +40,7 @@ import de.teamknowledge.myboard.ime.ShiftLongPressHandler
 import de.teamknowledge.myboard.ime.SpacebarSwipeConfig
 import de.teamknowledge.myboard.ime.SpacebarSwipeHandler
 import de.teamknowledge.myboard.ime.SpacebarSwipeMoveResult
+import de.teamknowledge.myboard.ime.TouchGeometryExtractor
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.ImeController
@@ -130,6 +131,8 @@ class PointerTracker(
     private val spacebarSwipeHandler = SpacebarSwipeHandler(spacebarSwipeConfig)
     // MYBOARD-TEMP:
     private val shiftLongPressHandler = ShiftLongPressHandler()
+    // MYBOARD-TEMP: Spatial key-center extractor for touch-coordinate decoding
+    private val touchGeometryExtractor = TouchGeometryExtractor()
 
     val trackedPeekPointer: StateFlow<TrackedPointer.Peek?>
         field = MutableStateFlow(null)
@@ -386,15 +389,29 @@ class PointerTracker(
             trackedPointer.repeatJob?.cancel()
             // MYBOARD-TEMP: Suppress normal space emission if spacebar cursor swipe occurred
             val consumedBySpacebarSwipe = spacebarSwipeHandler.onUp(up.id.value)
+            val downNorm = trackedPointer.down.position.normalized(size)
+            val activeLayerId = imeController.snapshotState().touchLayerId
+            val isExtendedPopup = trackedPointer.longPress.shouldShowExtendedPopup()
             imeController.updateState {
                 val output = when {
                     consumedBySpacebarSwipe -> null
                     trackedPointer.downKey == trackedMultiTapSeq.value?.touchKey -> null
-                    trackedPointer.longPress.shouldShowExtendedPopup() -> {
+                    isExtendedPopup -> {
                         trackedPointer.longPress.extendedKeys.getOrNull(trackedPointer.longPress.extendedFocusedIndex)
                             ?.data?.output
                     }
                     else -> trackedPointer.downKey.attrs.output
+                }
+                // MYBOARD-TEMP: Record RAM-only spatial tap coordinate before emit() triggers NLP suggest()
+                if (output != null) {
+                    val ch = TouchGeometryExtractor.extractSingleChar(output)
+                    if (ch != null && (ch.isLetter() || ch == '\'' || ch == '-')) {
+                        val geom = touchGeometryExtractor.geometryFor(touchKeyboard, activeLayerId)
+                        val tapPos = if (isExtendedPopup) trackedPointer.downKey.bounds.center else downNorm
+                        imeController.recordSpatialKeyTap(ch, tapPos.x, tapPos.y, geom)
+                    } else if (output != ImeActions.Backspace) {
+                        imeController.clearSpatialTrace()
+                    }
                 }
                 output?.let { emit(it) }
             }

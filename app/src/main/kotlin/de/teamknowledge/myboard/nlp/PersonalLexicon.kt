@@ -243,6 +243,7 @@ class PersonalLexiconOverlay {
         layout: KeyProximity.Layout,
         maxBudget: Double,
         maxResults: Int = 6,
+        touchTrace: WordTouchTrace? = null,
     ): List<Pair<PersonalWordEntry, Double>> = synchronized(lock) {
         if (stripped.length < 2) return emptyList()
         val results = ArrayList<Pair<PersonalWordEntry, Double>>(maxResults)
@@ -253,7 +254,7 @@ class PersonalLexiconOverlay {
             for ((sk, list) in map) {
                 if (abs(sk.length - stripped.length) > maxLenDiff) continue
                 // Quick stripped distance pre-check
-                val approx = KeyProximity.weightedDamerauLevenshtein(stripped, sk, layout, maxBudget)
+                val approx = KeyProximity.weightedDamerauLevenshtein(stripped, sk, layout, maxBudget, touchTrace)
                 if (approx.isInfinite()) continue
                 for (e in list) {
                     if (isBlockedLocked(e.word) || !seen.add(e.word)) continue
@@ -262,6 +263,7 @@ class PersonalLexiconOverlay {
                         b = e.word.lowercase(Locale.ROOT),
                         layout = layout,
                         maxCost = maxBudget + 0.35,
+                        touchTrace = touchTrace,
                     )
                     if (!exact.isInfinite()) {
                         results.add(e to exact)

@@ -116,7 +116,7 @@ object KeyProximity {
         }
     }
 
-    private fun isUmlautBasePair(a: Char, b: Char): Boolean {
+    internal fun isUmlautBasePair(a: Char, b: Char): Boolean {
         return (a == 'a' && b == 'ä') || (a == 'ä' && b == 'a') ||
             (a == 'o' && b == 'ö') || (a == 'ö' && b == 'o') ||
             (a == 'u' && b == 'ü') || (a == 'ü' && b == 'u') ||
@@ -132,6 +132,7 @@ object KeyProximity {
         b: String,
         layout: Layout = Layout.QWERTZ,
         maxCost: Double = 2.0,
+        touchTrace: WordTouchTrace? = null,
     ): Double {
         val n = a.length
         val m = b.length
@@ -141,6 +142,7 @@ object KeyProximity {
             return Double.POSITIVE_INFINITY
         }
 
+        val activeTrace = if (touchTrace != null && touchTrace.length == n) touchTrace else null
         val inf = maxCost + 10.0
         var prevPrev = DoubleArray(m + 1) { inf }
         var prev = DoubleArray(m + 1) { j -> j * INSERT_DELETE_COST }
@@ -153,7 +155,8 @@ object KeyProximity {
             val ai = a[i - 1]
             for (j in 1..m) {
                 val bj = b[j - 1]
-                val subCost = substitutionCost(ai, bj, layout)
+                val subCost = activeTrace?.substitutionCost(i - 1, bj, layout)
+                    ?: substitutionCost(ai, bj, layout)
                 var best = prev[j - 1] + subCost
                 val del = prev[j] + INSERT_DELETE_COST
                 if (del < best) best = del

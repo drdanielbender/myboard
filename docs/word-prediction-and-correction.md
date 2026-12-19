@@ -76,7 +76,7 @@ For any alphabetic `currentWord` (numbers, URLs, and emails are skipped), `Bilin
 | **Max-freq guided umlaut-tolerant prefix completions** (`CompactWordTrie.collectTopPrefixes`) | `wahrsc` → `wahrscheinlich`, `ubrig` → `übrigens`, `Platzch` → `Plätzchen` | `0.08–0.72` |
 | **German compound splitter fallback** (`GermanCompoundSplitter`) | Unseen compounds & 1-part compound typos with *Fugenlaute* (`Streitgesprach` → `Streitgespräch`, `Tgerapieplatz` → `Therapieplatz`) | `≤ 1.37` |
 
-`KeyProximity` uses physical 2D key coordinates for both **QWERTZ** (default German bilingual layout) and **QWERTY** (English layout).
+`KeyProximity` uses physical 2D key coordinates for both **QWERTZ** (default German bilingual layout) and **QWERTY** (English layout). When typing on touch keyboards, `TouchTraceBuffer` also records the exact normalized `(x, y)` tap coordinates for the active word in RAM (strictly cleared on Space/cursor move/privacy), letting `CompactWordTrie` and `KeyProximity` assign lower costs to borderline edge taps (e.g., left-edge `r` → `e` costs `~0.18` vs right-edge `r` → `t` `~0.70`). An opt-in `PersonalLexiconOverlay` / `PersonalLexiconStore` layers user-confirmed words (`keep` taps or 2-session repeated commits) and Smartbar-blocked words over the immutable base trie.
 
 ### 3.3 Bilingual Case & Validity Protection
 
@@ -214,6 +214,8 @@ After `"now I want "`, a left-to-right causal LM often gives `"the"` (as in `"no
 | Bilingual dictionary | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/BilingualDictionaryEngine.kt` | Simultaneous DE+EN lookup, umlaut/digraph folding, length-normalized confidence, compound fallback |
 | Compact word trie | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/CompactWordTrie.kt` | Precompiled MBT1 flat-array trie, max-freq prefix search, keyboard-weighted A* fuzzy search |
 | German compound splitter | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/GermanCompoundSplitter.kt` | Productive German compound decompounding with *Fugenlaute* and 1-part typo reconstruction |
+| Personal learned lexicon | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/PersonalLexicon.kt` / `PersonalLexiconStore.kt` | Opt-in local SQLite store + in-memory overlay for learned/blocked words & user-dict merge |
+| Spatial touch decoding | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/SpatialTouchTrace.kt` / `ime/TouchGeometryExtractor.kt` | RAM-only per-word normalized tap coordinates & rendered key-center spatial cost model |
 | Offline dict builder | `utils/build_myboard_dict.py` | Reproducible Leipzig + OpenSubtitles + AOSP dictionary blender & MBT1 binary trie compiler |
 | Keyboard proximity | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/KeyProximity.kt` | QWERTZ/QWERTY key coordinates & weighted Damerau-Levenshtein costs |
 | German orthography | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/GermanFolding.kt` | Digraph folding, diacritic stripping, case-style preservation |

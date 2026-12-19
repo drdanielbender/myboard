@@ -444,6 +444,7 @@ class MyboardTransformerSuggestionProvider(
     private var dictionary: BilingualDictionaryEngine? = null
     private val requestEpoch = AtomicLong(0L)
     private val learningSessionId = AtomicInteger(1)
+    val touchTraceBuffer: TouchTraceBuffer = TouchTraceBuffer()
     @Volatile
     private var debounceJob: Job? = null
     @Volatile
@@ -509,6 +510,7 @@ class MyboardTransformerSuggestionProvider(
         debounceJob?.cancel()
         debounceJob = null
         lastEmittedCandidates = emptyList()
+        touchTraceBuffer.clear()
         llmBackend.clearKvCache()
     }
 
@@ -521,6 +523,7 @@ class MyboardTransformerSuggestionProvider(
         debounceJob?.cancel()
         debounceJob = null
         lastEmittedCandidates = emptyList()
+        touchTraceBuffer.clear()
         val idleMs = configProvider().idleUnloadSeconds.coerceAtLeast(5) * 1000L
         llmBackend.notifyIdle(idleMs)
     }
@@ -638,7 +641,9 @@ class MyboardTransformerSuggestionProvider(
         }
 
         if (parsed.currentWord.isNotEmpty()) {
-            // Stage 1: Instant in-process DE+EN dictionary & typo suggestions (<2 ms), biased by sentence language.
+            // Stage 1: Instant in-process DE+EN dictionary & typo suggestions (<2 ms), biased by sentence language
+            // and refined with RAM-only spatial touch coordinates when aligned with the active word.
+            val wordTouchTrace = touchTraceBuffer.snapshotForWord(parsed.currentWord)
             val dictCandidates = dict?.suggest(
                 typedWord = parsed.currentWord,
                 maxCandidates = maxCandidateCount.coerceAtLeast(16),
@@ -646,6 +651,7 @@ class MyboardTransformerSuggestionProvider(
                 layout = layout,
                 sentenceStart = parsed.isSentenceStart,
                 languageBias = languageBias,
+                touchTrace = wordTouchTrace,
             ).orEmpty()
 
             val isTypedValid = dict?.isProtectedValidWord(
