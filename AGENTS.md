@@ -24,6 +24,11 @@ Upstream FlorisBoard `main` is actively rewriting the core IME engine (`keyboard
 - **Respect sensitive input**: Never log, store, or train on text or audio when `KeyVariation.PASSWORD` (or other sensitive/password editor attributes) or `isIncognitoMode` is active.
 - **Explicit user control over dataset capture**: Saving audio and text pairs for fine-tuning must be opt-in/toggleable, stored locally, and inspectable/deletable/exportable by the user.
 
+## Documentation & Delivery Workflow
+
+- **Keep documentation in sync**: For every feature or behavior change, update and/or extend the documentation in `website/` (Astro + Starlight static HTML site, verifying `npm --prefix website run build`), along with `UPSTREAM_PATCHES.md` and `docs/` where applicable, so the docs always reflect the current version accurately.
+- **Commit and push**: Commit and push completed changes (including their documentation updates) to `origin/myboard`.
+
 ## Build Environment Notes
 
 - Targets `arm64-v8a` in `lib/native/build.gradle.kts` for local builds.
