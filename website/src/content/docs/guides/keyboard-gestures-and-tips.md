@@ -16,6 +16,12 @@ Long-press the period key (`.`) to open a bounded multi-row punctuation popup an
 - **`!`** sits directly to the left of `?` for instant one-flick access.
 - Common symbols `, : ; - / " ' ( ) < > @ # % & € $` fill the rows cleanly without overflowing off the screen edge.
 
+### Spacing Before Punctuation
+
+In ordinary text fields, typing `.`, `,`, `?`, `!`, `;`, or `:` removes the run of regular spaces between the preceding word and the new mark. This also removes the space added by an accepted suggestion. For example, after accepting `Hallo`, type `?` and then `!` to get `Hallo?!`.
+
+The shortcut preserves indentation, line breaks, tabs, and nonbreaking spaces. It also leaves punctuation spacing alone when replacing selected text, when pasting, and in private or specialized fields such as passwords, URLs, and email addresses.
+
 ### Top-Row Number Popups (`1–0`) (`W4`)
 When the dedicated number row is hidden, long-pressing the top letter row (`Q W E R T Z U I O P`) defaults to digits **`1` through `0`** ahead of umlauts/accents—with `7` anchored bottom-right on `U` so `ü`/`Ü` sits cleanly to its left.
 

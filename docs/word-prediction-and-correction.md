@@ -172,6 +172,8 @@ After `"now I want "`, a left-to-right causal LM often gives `"the"` (as in `"no
 
 `AutoCommitRevertTracker` enforces a single source of truth between what the Smartbar highlights and what pressing Space commits.
 
+In ordinary text fields, a typed `.`, `,`, `?`, `!`, `;`, or `:` attaches to the preceding word or its punctuation by removing intervening ASCII spaces, including spaces inserted by completion or auto-commit. This spacing rule is independent of the auto-commit setting. The edit planner requires a collapsed selection and matching live editor context, and skips private and specialized fields as well as clipboard input.
+
 ### 6.1 Auto-Commit Modes
 
 | Mode | Non-valid Typed Word | Valid Typed Word |

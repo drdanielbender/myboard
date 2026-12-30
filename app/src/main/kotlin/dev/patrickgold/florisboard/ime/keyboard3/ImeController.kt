@@ -27,6 +27,7 @@ import de.teamknowledge.myboard.ime.BackspaceContextHelper
 import de.teamknowledge.myboard.ime.BackspaceReconciler
 import de.teamknowledge.myboard.ime.ExpectedSelectionTracker
 import de.teamknowledge.myboard.ime.PendingBackspaceEdit
+import de.teamknowledge.myboard.ime.PunctuationSpacing
 import de.teamknowledge.myboard.nlp.AutoCommitRevertTracker
 import de.teamknowledge.myboard.nlp.MyboardPrivacyGate
 import de.teamknowledge.myboard.nlp.MyboardSuggestionBridge
@@ -521,7 +522,9 @@ class ImeController(
             return true
         }
 
-        override fun emitText(value: K3String) {
+        override fun emitText(value: K3String) = emitText(value, isTyped = true)
+
+        private fun emitText(value: K3String, isTyped: Boolean) {
             // MYBOARD-TEMP: Word-boundary auto-commit hook (Space, punctuation, newline) with 1-step revert tracking.
             val rawText = value.toText()
             if (AutoCommitRevertTracker.isAutoCommitTrigger(rawText, state.flags.keyVariation)) {
@@ -535,9 +538,20 @@ class ImeController(
             }
             myboardSuggestionBridge?.clearPendingRevert()
             cancelPendingBackspaceSync()
-            // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
-            state.editor.withPreviousContent(state.content) {
-                super.emitText(value)
+            // MYBOARD-TEMP: Attach typed punctuation to the preceding word across ordinary spaces.
+            val spacingEdit = if (isTyped) {
+                PunctuationSpacing.plan(state.content, rawText, state.editor.info.inputAttributes, isPrivateSession) {
+                    state.editor.getSurroundingTextSnapshot(it, 0)
+                }
+            } else null
+            if (spacingEdit != null) {
+                state.editor.replaceBeforeCursor(spacingEdit.charsToDeleteBeforeCursor, spacingEdit.textToInsert)
+                super.resetContent(spacingEdit.newSelection, spacingEdit.newSurroundingText)
+            } else {
+                // MYBOARD-TEMP: Pass pre-edit content to ImeEditor for minimal InputConnection diffs.
+                state.editor.withPreviousContent(state.content) {
+                    super.emitText(value)
+                }
             }
             expectedSelectionTracker.push(state.content.selection)
             reevaluateInputShiftState()
@@ -822,7 +836,7 @@ class ImeController(
                 ItemType.TEXT -> {
                     val text = item.text?.asK3String()
                     if (text != null) {
-                        emitText(text)
+                        emitText(text, isTyped = false)
                         true
                     } else {
                         false
