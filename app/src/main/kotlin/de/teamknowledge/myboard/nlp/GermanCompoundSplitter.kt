@@ -52,6 +52,35 @@ object GermanCompoundSplitter {
     private const val COMPOUND_BASE_PENALTY = 0.10
     private const val COMPOUND_FUZZY_PENALTY = 0.12
 
+    /** Checks whether an apparent missed space could be part of a productive German noun compound. */
+    internal fun isPlausibleNounCompound(word: String, trie: CompactWordTrie): Boolean {
+        val lower = word.lowercase(Locale.GERMAN)
+        val stripped = GermanFolding.stripUmlauts(lower)
+        if (stripped.length !in MIN_WORD_LEN..MAX_WORD_LEN || stripped.length != lower.length) return false
+        val hasNounCasing = word.first().isUpperCase() &&
+            (word.drop(1).all { it.isLowerCase() } || word.all { it.isUpperCase() })
+
+        for (split in MIN_PART_LEN..(stripped.length - MIN_PART_LEN)) {
+            val leftEntry = bestGermanPartEntry(
+                trie, stripped.substring(0, split), MIN_CLEAN_DE_FREQ, allowPossiblyOffensive = true,
+            ) ?: continue
+            val left = trie.wordAt(leftEntry)
+            if (!left.equals(lower.substring(0, split), ignoreCase = true)) continue
+            if (!hasNounCasing && !left.first().isUpperCase()) continue
+
+            for (fuge in FUGENLAUTE) {
+                val rightStart = split + fuge.length
+                if (stripped.length - rightStart < MIN_PART_LEN || !lower.startsWith(fuge, split)) continue
+                val rightEntry = bestGermanPartEntry(
+                    trie, stripped.substring(rightStart), MIN_CLEAN_DE_FREQ, allowPossiblyOffensive = true,
+                ) ?: continue
+                val right = trie.wordAt(rightEntry)
+                if (right.first().isUpperCase() && right.equals(lower.substring(rightStart), ignoreCase = true)) return true
+            }
+        }
+        return false
+    }
+
     fun suggestCompounds(
         typedWord: String,
         trie: CompactWordTrie,

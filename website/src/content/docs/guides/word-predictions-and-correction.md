@@ -23,10 +23,13 @@ Backed by a precompiled **253,175-entry** German + English compact trie (`biling
 | **German ASCII digraphs** | `fuer` → `für`, `ueber` → `über`, `strasse` → `Straße`, `strassw` → `Straße` |
 | **German noun capitalization** | `haus` → `Haus`, `gespräch` → `Gespräch` (respecting English lowercase words) |
 | **1-edit & 2-edit keyboard slips** | `Dankr` → `Danke`, `geszrahlt` → `gestrahlt`, `ublivh` → `üblich`, `frklappt` → `geklappt` |
+| **Missed spaces** | `thebuilding` → `the building`, `thebbuilding` → `the building`, `keinevAhnung` → `keine Ahnung` |
 | **Missing trailing letters** | `Badehos` → `Badehose`, `Wochenend` → `Wochenende` |
 | **Spatial touch-coordinate disambiguation** | Tapping the left edge of `r` strongly favors `e` (`Danke`) over `t` (`Dankt`), using the exact rendered key geometry in RAM |
 | **Unseen German compounds** | `Streitgesprach` → `Streitgespräch`, `Tgerapieplatz` → `Therapieplatz`, `Urlaunsantrag` → `Urlaubsantrag` |
 | **Umlaut-tolerant prefix completions** | `ubrig` → `übrigens`, `Platzch` → `Plätzchen`, `wahrsc` → `wahrscheinlich` |
+
+Missed-space suggestions work with the bundled dictionary. Myboard looks for a single clear split into two common words in German or English when a space was omitted or a nearby bottom-row key was pressed. It keeps the typed casing and checks for valid words and plausible German compounds before offering the split. When auto-accept is enabled and the correction is highlighted, Space accepts it and one immediate Backspace restores the original text.
 
 ## Auto-Commit Modes & Zero-Lock-In Safety Nets
 

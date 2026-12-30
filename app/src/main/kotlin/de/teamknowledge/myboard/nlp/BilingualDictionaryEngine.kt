@@ -241,13 +241,18 @@ class BilingualDictionaryEngine private constructor(
             editCost: Double,
             isPrefix: Boolean,
             applyPersonalBoost: Boolean = true,
+            preserveTypedCasing: Boolean = false,
         ) {
             if (!allowPossiblyOffensive && isOffensive) return
             if (overlay != null && overlay.isBlocked(canonical)) return
             val boost = if (applyPersonalBoost && overlay != null) overlay.baseDictBoostFor(canonical) else 0
             val boostedDeFreq = if (deFreq > 0) min(255, deFreq + boost) else 0
             val boostedEnFreq = if (enFreq > 0) min(255, enFreq + boost) else 0
-            val display = GermanFolding.applyCaseStyle(typedWord, canonical, sentenceStart)
+            val display = if (preserveTypedCasing) {
+                canonical
+            } else {
+                GermanFolding.applyCaseStyle(typedWord, canonical, sentenceStart)
+            }
             val isExact = display == typedWord
             val effFreq = effectiveFreqForLanguage(boostedDeFreq, boostedEnFreq, languageBias)
             val baseFreq = if (effFreq > 0) effFreq else max(boostedDeFreq, boostedEnFreq)
@@ -530,6 +535,22 @@ class BilingualDictionaryEngine private constructor(
                         isPrefix = false,
                     )
                 }
+            }
+        }
+
+        // Any bundled spelling at this node (including accents/case variants) takes priority over splitting.
+        if (!isTypedProtected && (exactNode < 0 || trie.entryCountOf(exactNode) == 0)) {
+            MissedSpaceCorrector.find(typedWord, trie, layout, allowPossiblyOffensive, overlay)?.let { split ->
+                considerRaw(
+                    canonical = split.text,
+                    deFreq = split.deFreq,
+                    enFreq = split.enFreq,
+                    isOffensive = false,
+                    editCost = split.editCost,
+                    isPrefix = false,
+                    applyPersonalBoost = false,
+                    preserveTypedCasing = true,
+                )
             }
         }
 

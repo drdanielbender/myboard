@@ -48,7 +48,7 @@ import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-private class FakeLlmBackend(
+internal class FakeLlmBackend(
     var ready: Boolean = true,
     var loadSucceeds: Boolean = ready,
     var loadDelayMs: Long = 0L,

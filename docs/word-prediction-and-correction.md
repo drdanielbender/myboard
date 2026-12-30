@@ -58,7 +58,7 @@ Stage 1 runs in-process in `BilingualDictionaryEngine`, backed by a precompiled 
 
 ### 3.2 Candidate Generation
 
-For any alphabetic `currentWord` (numbers, URLs, and emails are skipped), `BilingualDictionaryEngine.suggest()` collects candidates across six mechanisms:
+For any alphabetic `currentWord` (numbers, URLs, and emails are skipped), `BilingualDictionaryEngine.suggest()` collects candidates using these mechanisms.
 
 | Mechanism | Examples | Base Edit Cost |
 | :--- | :--- | :---: |
@@ -70,6 +70,7 @@ For any alphabetic `currentWord` (numbers, URLs, and emails are skipped), `Bilin
 | **1-edit adjacent key substitution** (`KeyProximity`, dist ≤ 1.20) | `then` → `them` (`n`↔`m`), `mit` → `mir` (`t`↔`r`) | `0.45` |
 | **1-edit adjacent transposition** | `teh` → `the`, `from` → `form` | `0.50` |
 | **1-edit insertion / deletion** | `vieleicht` → `vielleicht`, `hauss` → `Haus` | `0.65` |
+| **Missed space** (`MissedSpaceCorrector`) | `thebuilding` → `the building`, `thebbuilding` → `the building`, `keinevAhnung` → `keine Ahnung` | `0.18` for an omission, `0.38` for a nearby bottom-row key |
 | **1-edit diagonal key substitution** (dist ≤ 1.75) | Diagonal neighbors on QWERTZ/QWERTY | `0.72` |
 | **1-edit distant key substitution** (dist > 1.75) | Distant keys | `1.00` |
 | **Full-vocab weighted Trie fuzzy search** (`CompactWordTrie.searchFuzzy`) | 1-edit & 2-edit slips anywhere in the word (`frklappt` → `geklappt`, `ublivh` → `üblich`, `Dankr` → `Danke`) in umlaut-stripped space | `≤ 1.45` |
@@ -82,6 +83,12 @@ For any alphabetic `currentWord` (numbers, URLs, and emails are skipped), `Bilin
 
 - **German noun capitalization without clobbering English**: Typing lowercase `haus` is not valid in EN or DE lowercase, so `Haus` is offered and eligible for auto-commit. Typing lowercase `gift` *is* valid in English (`gift`), so the dictionary stage does not blindly overwrite it with German `Gift`.
 - **Protected word threshold**: `isProtectedValidWord()` checks whether the typed word exists in the active `languageBias` with frequency `>= 90` (on the 0–255 scale). Obscure tail fragments below `90` (e.g., rare `vers` vs. `version`) do not block obvious completions, while all normal words remain protected in Stage 1.
+
+### 3.4 Missed-Space Correction
+
+The dictionary checks tokens of up to 26 letters for a single clear split. Both parts must be common exact spellings in the same language and at least two letters long. At each boundary, Myboard checks for an omitted space or one stray key in the middle of the bottom letter row on QWERTZ or QWERTY. The split preserves typed casing. The dictionary skips ambiguous splits and checks for known words and plausible German compounds before offering a correction.
+
+Missed-space suggestions work without an LLM. They use the existing Smartbar ranking and auto-accept mode. When Space commits a highlighted split, one immediate Backspace restores the original unsplit text and suppresses repeat auto-accept for that input in the current field.
 
 ---
 
@@ -215,6 +222,7 @@ In ordinary text fields, a typed `.`, `,`, `?`, `!`, `;`, or `:` attaches to the
 | Language bias detector | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/SentenceLanguageDetector.kt` | Rolling 20-word DE/EN/BOTH sentence language detection |
 | Bilingual dictionary | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/BilingualDictionaryEngine.kt` | Simultaneous DE+EN lookup, umlaut/digraph folding, length-normalized confidence, compound fallback |
 | Compact word trie | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/CompactWordTrie.kt` | Precompiled MBT1 flat-array trie, max-freq prefix search, keyboard-weighted A* fuzzy search |
+| Missed-space correction | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/MissedSpaceCorrector.kt` | Bounded exact dictionary splits for omitted spaces and stray bottom-row keys |
 | German compound splitter | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/GermanCompoundSplitter.kt` | Productive German compound decompounding with *Fugenlaute* and 1-part typo reconstruction |
 | Personal learned lexicon | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/PersonalLexicon.kt` / `PersonalLexiconStore.kt` | Opt-in local SQLite store + in-memory overlay for learned/blocked words & user-dict merge |
 | Spatial touch decoding | `app/src/main/kotlin/de/teamknowledge/myboard/nlp/SpatialTouchTrace.kt` / `ime/TouchGeometryExtractor.kt` | RAM-only per-word normalized tap coordinates & rendered key-center spatial cost model |

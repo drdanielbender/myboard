@@ -80,6 +80,12 @@ object KeyProximity {
         Layout.QWERTY -> qwertyCoords
     }
 
+    internal fun isNearSpacebar(char: Char, layout: Layout): Boolean {
+        val key = coordsFor(layout)[char.lowercaseChar()] ?: return false
+        // The modeled spacebar sits below the middle of the bottom letter row.
+        return key.y == 2f && key.x in 3f..7f
+    }
+
     /**
      * Euclidean distance in key-width units between two keys on [layout], or `Float.MAX_VALUE`
      * if either character is not mapped.
