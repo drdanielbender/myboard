@@ -18,7 +18,9 @@ Long-press the period key (`.`) to open a bounded multi-row punctuation popup an
 
 ### Spacing Before Punctuation
 
-In ordinary text fields, typing `.`, `,`, `?`, `!`, `;`, or `:` removes the run of regular spaces between the preceding word and the new mark. This also removes the space added by an accepted suggestion. For example, after accepting `Hallo`, type `?` and then `!` to get `Hallo?!`.
+In ordinary text fields, typing `.`, `,`, `?`, `!`, `;`, or `:` removes the run of regular spaces between the preceding word and the new mark. This also removes the space added when a suggestion is tapped or accepted with Space. For example, after accepting `Hallo`, type `?` and then `!` to get `Hallo?!`.
+
+Myboard checks the live cursor and text before trimming spaces. Explicit message fields can use this shortcut with dictionary suggestions disabled.
 
 The shortcut preserves indentation, line breaks, tabs, and nonbreaking spaces. It also leaves punctuation spacing alone when replacing selected text, when pasting, and in private or specialized fields such as passwords, URLs, and email addresses.
 

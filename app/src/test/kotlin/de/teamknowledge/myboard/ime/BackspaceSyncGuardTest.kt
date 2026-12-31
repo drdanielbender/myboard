@@ -164,6 +164,32 @@ class BackspaceSyncGuardTest : FunSpec({
                 nowMs = 2000L,
             ) shouldBe false
         }
+
+        test("a recent matching probe is reused across repeated Backspace until its window expires") {
+            val regularText = "A long cached text before the cursor"
+            val pending = PendingBackspaceEdit(
+                generation = 2L,
+                preContent = content(textBefore = regularText + "x", cursor = regularText.length + 1),
+                timestampMs = 1000L,
+                lastMatchingProbeMs = 999L,
+            )
+            val current = content(textBefore = regularText, cursor = regularText.length)
+
+            BackspaceReconciler.shouldReconcileBeforeBackspace(current, pending, true, 1050L) shouldBe false
+            BackspaceReconciler.shouldReconcileBeforeBackspace(current, pending, true, 1060L) shouldBe true
+        }
+
+        test("a depleted buffer still refreshes immediately after a matching probe") {
+            val pending = PendingBackspaceEdit(
+                generation = 2L,
+                preContent = content(textBefore = "abcdefx", cursor = 50),
+                timestampMs = 1000L,
+                lastMatchingProbeMs = 999L,
+            )
+            val depleted = content(textBefore = "abcdef", cursor = 49)
+
+            BackspaceReconciler.shouldReconcileBeforeBackspace(depleted, pending, true, 1010L) shouldBe true
+        }
     }
 
     context("BackspaceReconciler.reconcile") {
@@ -260,6 +286,28 @@ class BackspaceSyncGuardTest : FunSpec({
             )
 
             BackspaceReconciler.reconcile(optimisticAfterBs1, pre, snapshot) shouldBe null
+        }
+
+        for ((description, cachedBefore) in listOf("low" to "suffix", "empty" to "")) {
+            test("a matching reconciliation snapshot replenishes a $description buffer in the same read") {
+                val liveBefore = "A longer editor context ending in a suffix"
+                val beforeDelete = content(
+                    textBefore = cachedBefore + "x",
+                    cursor = liveBefore.length + 1,
+                )
+                val afterDelete = content(textBefore = cachedBefore, cursor = liveBefore.length)
+                val snapshot = EditorTextSnapshot(
+                    surroundingText = K3SurroundingText(textBefore = liveBefore),
+                    selection = afterDelete.selection,
+                    requestedBeforeChars = 384,
+                )
+
+                BackspaceContextHelper.needsContextRefresh(afterDelete) shouldBe true
+                BackspaceReconciler.reconcile(afterDelete, beforeDelete, snapshot) shouldBe ReconciledEditorState(
+                    selection = afterDelete.selection,
+                    surroundingText = snapshot.surroundingText,
+                )
+            }
         }
 
         test("sanitizes leading orphan low surrogate on reconciled snapshot") {

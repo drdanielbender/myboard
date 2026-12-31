@@ -48,6 +48,7 @@ data class PendingBackspaceEdit(
     val generation: Long,
     val preContent: K3Content,
     val timestampMs: Long,
+    val lastMatchingProbeMs: Long? = null,
 )
 
 /**
@@ -245,13 +246,15 @@ object BackspaceReconciler {
         if (currentContent.selection.isCollapsed() && currentContent.surroundingText.textBefore.isEmpty()) {
             return true
         }
+        if (BackspaceContextHelper.needsContextRefresh(currentContent)) return true
         // If a previous backspace edit is still unconfirmed after a Compose frame window, probe
         // before applying the next backspace so multi-char prefixes stay in sync too.
         if (pendingBackspace != null &&
             hasPendingEdits &&
             nowMs - pendingBackspace.timestampMs >= SYNC_PROBE_MIN_ELAPSED_MS
         ) {
-            return true
+            val lastMatch = pendingBackspace.lastMatchingProbeMs
+            return lastMatch == null || nowMs - lastMatch >= DEFERRED_RECONCILE_DELAY_MS
         }
         return false
     }
@@ -260,8 +263,8 @@ object BackspaceReconciler {
      * Compares [currentContent] against [snapshot] read from the live `InputConnection`.
      *
      * Returns a [ReconciledEditorState] if the live editor diverged from [currentContent] (e.g.,
-     * because the editor intercepted `deleteSurroundingText` to clear inline autocomplete), or
-     * `null` if the editor matches [currentContent].
+     * because the editor intercepted `deleteSurroundingText` to clear inline autocomplete) or if
+     * the matching snapshot replenishes a depleted buffer. Otherwise returns `null`.
      */
     fun reconcile(
         currentContent: K3Content,
@@ -276,7 +279,7 @@ object BackspaceReconciler {
             if (snapshot.selection == currentContent.selection &&
                 textMatchesExpected(currentContent, sanitized)
             ) {
-                return null
+                return refillFromMatchingSnapshot(currentContent, sanitized)
             }
             return ReconciledEditorState(
                 selection = snapshot.selection,
@@ -286,9 +289,14 @@ object BackspaceReconciler {
 
         // Fallback when absolute selection offset is unavailable (API 26–30 or offset == -1).
         if (!hasInconsistentState(currentContent) &&
+            snapshot.surroundingText.textBefore.length <= currentContent.selection.min &&
             textMatchesExpected(currentContent, snapshot.surroundingText)
         ) {
-            return null
+            val sanitized = BackspaceContextHelper.sanitizeRefreshedSurrounding(
+                selection = currentContent.selection,
+                surrounding = snapshot.surroundingText,
+            )
+            return refillFromMatchingSnapshot(currentContent, sanitized)
         }
 
         val inferredSelection = inferSelectionWithoutOffset(
@@ -304,6 +312,20 @@ object BackspaceReconciler {
             selection = inferredSelection,
             surroundingText = sanitized,
         )
+    }
+
+    private fun refillFromMatchingSnapshot(
+        content: K3Content,
+        surrounding: K3SurroundingText,
+    ): ReconciledEditorState? {
+        if (!BackspaceContextHelper.needsContextRefresh(content)) return null
+        val cachedLength = content.surroundingText.textBefore.length
+        val refreshedLength = surrounding.textBefore.length
+        if (refreshedLength <= cachedLength) return null
+        if (cachedLength > 0 && refreshedLength < BackspaceContextHelper.MIN_TEXT_BEFORE_LENGTH &&
+            refreshedLength != content.selection.min
+        ) return null
+        return ReconciledEditorState(content.selection, surrounding)
     }
 
     private fun textMatchesExpected(

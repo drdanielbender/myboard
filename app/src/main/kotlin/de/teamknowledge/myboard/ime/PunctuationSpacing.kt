@@ -28,6 +28,7 @@ internal object PunctuationSpacing {
         typedText: String,
         attributes: InputAttributes,
         isPrivate: Boolean,
+        readExtracted: ((charsBefore: Int) -> EditorTextSnapshot?)? = null,
         readEditor: (charsBefore: Int) -> EditorTextSnapshot?,
     ): MyboardTextContext.TextReplacePlan? {
         if (typedText.isEmpty() || typedText.any { it !in MARKS }) return null
@@ -42,8 +43,12 @@ internal object PunctuationSpacing {
 
         // Confirm the suffix and cursor against the editor before deleting from cached context.
         val suffix = before.substring(lastWordCharacter)
-        val snapshot = readEditor(suffix.length) ?: return null
-        if (snapshot.surroundingText.textBefore != suffix ||
+        val surrounding = readEditor(suffix.length)
+        if (surrounding?.surroundingText?.textSelected?.isNotEmpty() == true) return null
+        val snapshot = surrounding?.takeIf { it.selection != null }
+            ?: readExtracted?.invoke(suffix.length)
+            ?: return null
+        if (!snapshot.surroundingText.textBefore.endsWith(suffix) ||
             snapshot.surroundingText.textSelected.isNotEmpty() ||
             snapshot.selection != content.selection
         ) return null
@@ -69,16 +74,15 @@ internal object PunctuationSpacing {
     }
 
     private fun isProseEditor(attributes: InputAttributes): Boolean {
-        if (attributes.type != InputAttributes.Type.TEXT ||
-            attributes.flagTextAutoComplete || attributes.flagTextNoSuggestions
-        ) return false
+        if (attributes.type != InputAttributes.Type.TEXT || attributes.flagTextAutoComplete) return false
         return when (attributes.variation) {
-            InputAttributes.Variation.NORMAL,
-            InputAttributes.Variation.EMAIL_SUBJECT,
             InputAttributes.Variation.LONG_MESSAGE,
             InputAttributes.Variation.SHORT_MESSAGE,
-            InputAttributes.Variation.WEB_EDIT_TEXT,
                 -> true
+            InputAttributes.Variation.NORMAL,
+            InputAttributes.Variation.EMAIL_SUBJECT,
+            InputAttributes.Variation.WEB_EDIT_TEXT,
+                -> !attributes.flagTextNoSuggestions
             else -> false
         }
     }

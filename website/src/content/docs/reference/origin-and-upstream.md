@@ -50,10 +50,10 @@ Every temporary workaround in upstream FlorisBoard files is tracked for clean re
 | **W6** | Persistent Smartbar collapsed state & auto-commit candidate pill highlight | `Smartbar.kt`, `CandidatesRow.kt` |
 | **W7** | On-device voice mic routing & text commit/undo bridge | `ImeController.kt` |
 | **W8** | Long-press Shift for Caps Lock & Shift corner hint | `PointerTracker.kt`, `ImeController.kt`, `TouchModel.kt`, `ImeKeyboardBox.kt` |
-| **W9** | Inline-autocomplete Backspace reconciliation & atomic selection sync (Firefox / Chromium URL bars) | `ImeController.kt`, `ImeEditor.kt` |
+| **W9** | Inline-autocomplete Backspace reconciliation, shared context refill, and atomic selection sync | `ImeController.kt`, `ImeEditor.kt` |
 | **W10** | RAM-only spatial touch-coordinate tap trace capture before `emit()` | `PointerTracker.kt`, `ImeController.kt` |
 | **W11** | Offline bilingual (DE + EN) Emoji Search in `MediaInputLayout` with non-focus-stealing `EmitInterceptor` input | `MediaInputLayout.kt` |
-| **W12** | Trim ordinary spaces before typed punctuation in prose editors | `ImeController.kt` |
+| **W12** | Trim ordinary spaces before typed punctuation after verifying the live cursor and text | `ImeController.kt`, `ImeEditor.kt` |
 
 ## Permanent Fork Touchpoints
 

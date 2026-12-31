@@ -181,6 +181,8 @@ After `"now I want "`, a left-to-right causal LM often gives `"the"` (as in `"no
 
 In ordinary text fields, a typed `.`, `,`, `?`, `!`, `;`, or `:` attaches to the preceding word or its punctuation by removing intervening ASCII spaces, including spaces inserted by completion or auto-commit. This spacing rule is independent of the auto-commit setting. The edit planner requires a collapsed selection and matching live editor context, and skips private and specialized fields as well as clipboard input.
 
+Explicit short- and long-message fields can use punctuation spacing with dictionary suggestions disabled. When a surrounding-text response lacks an absolute cursor, Myboard requests extracted text once and checks the cursor and suffix from that single response. It accepts a non-partial window of up to 2,048 UTF-16 code units and inserts punctuation with its existing spacing if verification fails.
+
 ### 6.1 Auto-Commit Modes
 
 | Mode | Non-valid Typed Word | Valid Typed Word |
@@ -199,6 +201,8 @@ In ordinary text fields, a typed `.`, `,`, `?`, `!`, `;`, or `:` attaches to the
 
 - **Debounced ML calls**: Keystrokes cancel pending Stage 2 coroutines via a monotonic `requestEpoch`; inference only runs after typing pauses for `debounceMs` (default `105 ms`, configurable `50–250 ms`).
 - **Top-3 visible diff suppression**: `CandidateScoreFusion.hasVisibleTop3Changed()` suppresses Stage 2 UI updates unless at least one of the visible top-3 candidate strings or auto-commit highlight flags actually changed.
+
+Backspace shares one editor snapshot between cursor reconciliation and context refill. A matching probe in an ordinary text field suppresses another pre-edit probe for 60 ms while the cached context is usable. A depleted cache or inconsistent state can trigger an immediate read. URL, email, and editor-completion fields keep their prompt reconciliation checks.
 
 ---
 

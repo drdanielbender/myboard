@@ -86,7 +86,11 @@ open class ImeEditor(
 
     // MYBOARD-TEMP: Snapshot live surrounding text + exact selection (API 31+) to detect and
     // reconcile backspace desyncs on inline-autocomplete editors (e.g. Firefox URL bar).
-    fun getSurroundingTextSnapshot(charsBefore: Int, charsAfter: Int): EditorTextSnapshot? {
+    fun getSurroundingTextSnapshot(
+        charsBefore: Int,
+        charsAfter: Int,
+        allowSeparateReads: Boolean = true,
+    ): EditorTextSnapshot? {
         val ic = ic.get() ?: return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val st = try {
@@ -122,6 +126,7 @@ open class ImeEditor(
                 )
             }
         }
+        if (!allowSeparateReads) return null
         val textBeforeCursor = try {
             ic.getTextBeforeCursor(charsBefore, 0)
         } catch (_: RuntimeException) {

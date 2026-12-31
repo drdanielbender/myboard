@@ -37,7 +37,7 @@ class PunctuationSpacingTest : FunSpec({
         test("typing $mark after a word replaces the full run of ordinary spaces") {
             val input = punctuationInput(before = "\tGrüße   ", after = " rest")
 
-            input.emitText(mark.asK3String())
+            input.emit(mark.asK3String())
 
             input.state.editor.text shouldBe "\tGrüße$mark rest"
             input.state.content.selection shouldBe K3TextRange(7)
@@ -54,6 +54,82 @@ class PunctuationSpacingTest : FunSpec({
         input.emitText("!".asK3String())
 
         input.state.editor.text shouldBe "hello?!"
+    }
+
+    test("a typed period attaches in a prose message field that disables dictionary suggestions") {
+        val attributes = InputAttributes.wrap(
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+        )
+        val input = punctuationInput(before = "A draft sentence ", attributes = attributes)
+
+        input.emit(".".asK3String())
+
+        input.state.editor.text shouldBe "A draft sentence."
+    }
+
+    test("a wider live snapshot can confirm the suffix when its absolute cursor matches") {
+        val before = "A draft sentence  "
+        val content = punctuationInput(before).state.content
+
+        val plan = PunctuationSpacing.plan(content, ".", proseAttributes, isPrivate = false) { charsBefore ->
+            // An extracted-text read can supply a larger window and an absolute cursor.
+            EditorTextSnapshot(K3SurroundingText(textBefore = before), content.selection, charsBefore)
+        }
+
+        plan?.charsToDeleteBeforeCursor shouldBe 2
+        plan?.newSurroundingText?.textBefore shouldBe "A draft sentence."
+    }
+
+    test("punctuation after a Space auto-commit can use a verified offset-less editor fallback") {
+        val input = punctuationInput("We saw thebbuilding")
+        val commit = checkNotNull(MyboardTextContext.planReplaceBeforeCursor(
+            content = input.state.content,
+            charsToDelete = "thebbuilding".length,
+            textToInsert = "the building ",
+        ))
+        input.applyEdit(commit)
+        input.state.editor.exposesAbsoluteCursor = false
+
+        input.emit("?".asK3String())
+        input.emit("!".asK3String())
+
+        input.state.editor.text shouldBe "We saw the building?!"
+        input.state.editor.extractedReads shouldBe 1
+    }
+
+    test("offset-less surrounding text cannot lend its suffix to a different extracted-text cursor") {
+        val before = "word  "
+        val liveText = "$before $before"
+        val content = punctuationInput(before, after = " $before").state.content
+
+        val plan = PunctuationSpacing.plan(
+            content = content,
+            typedText = "!",
+            attributes = proseAttributes,
+            isPrivate = false,
+            readExtracted = { charsBefore ->
+                PunctuationExtractedSnapshot.fromWindow(liveText, 0, liveText.length, liveText.length, -1, charsBefore)
+            },
+        ) { charsBefore ->
+            EditorTextSnapshot(K3SurroundingText(textBefore = "d  "), selection = null, requestedBeforeChars = charsBefore)
+        }
+
+        plan shouldBe null
+    }
+
+    test("extracted-text fallback requires a bounded non-partial window and valid collapsed selection") {
+        PunctuationExtractedSnapshot.fromWindow("word ", 40, 5, 5, -1, 2) shouldBe EditorTextSnapshot(
+            surroundingText = K3SurroundingText(textBefore = "d "),
+            selection = K3TextRange(45),
+            requestedBeforeChars = 2,
+        )
+        PunctuationExtractedSnapshot.fromWindow("word ", 40, 5, 5, 0, 2) shouldBe null
+        PunctuationExtractedSnapshot.fromWindow("word ", 40, 4, 5, -1, 2) shouldBe null
+        PunctuationExtractedSnapshot.fromWindow("word ", -1, 5, 5, -1, 2) shouldBe null
+        PunctuationExtractedSnapshot.fromWindow("word ", 40, 6, 6, -1, 2) shouldBe null
+        PunctuationExtractedSnapshot.fromWindow("word ", 40, 1, 1, -1, 2) shouldBe null
+        PunctuationExtractedSnapshot.fromWindow(" ".repeat(2049), 40, 5, 5, -1, 2) shouldBe null
     }
 
     test("a typed mark closes a gap after punctuation already attached to a word") {
@@ -145,7 +221,14 @@ class PunctuationSpacingTest : FunSpec({
         test("matching live suffix does not allow a spacing edit with $description") {
             val content = punctuationInput(before = "word  ", after = " word  ").state.content
 
-            PunctuationSpacing.plan(content, "!", proseAttributes, isPrivate = false) { charsBefore ->
+            val readExtracted: ((Int) -> EditorTextSnapshot?)? = if (liveSelection == null) {
+                null
+            } else {
+                { error("A mismatched absolute cursor must skip the fallback") }
+            }
+            PunctuationSpacing.plan(
+                content, "!", proseAttributes, isPrivate = false, readExtracted = readExtracted,
+            ) { charsBefore ->
                 EditorTextSnapshot(K3SurroundingText(textBefore = "d  "), liveSelection, charsBefore)
             } shouldBe null
         }
@@ -154,7 +237,12 @@ class PunctuationSpacingTest : FunSpec({
 
 private val proseAttributes = InputAttributes.wrap(InputType.TYPE_CLASS_TEXT)
 
-private fun punctuationInput(before: String, selected: String = "", after: String = ""): PunctuationInput {
+private fun punctuationInput(
+    before: String,
+    selected: String = "",
+    after: String = "",
+    attributes: InputAttributes = proseAttributes,
+): PunctuationInput {
     val content = K3Content(
         selection = K3TextRange(before.length, before.length + selected.length),
         composition = null,
@@ -162,26 +250,31 @@ private fun punctuationInput(before: String, selected: String = "", after: Strin
         inputContext = before.asK3String(),
     )
     val editor = PunctuationEditor(before + selected + after, content.selection)
-    return PunctuationInput(PunctuationState(K3Model.Empty, editor, content, K3LayerId.BASE))
+    return PunctuationInput(PunctuationState(K3Model.Empty, editor, content, K3LayerId.BASE), attributes)
 }
 
-private class PunctuationInput(state: PunctuationState) :
+private class PunctuationInput(state: PunctuationState, private val attributes: InputAttributes) :
     K3InputMethod.UpdateStateScope<PunctuationState, PunctuationEditor>(state) {
     override fun emitText(value: K3String) {
         val editor = state.editor
         val edit = PunctuationSpacing.plan(
             content = state.content,
             typedText = value.toText(),
-            attributes = proseAttributes,
+            attributes = attributes,
             isPrivate = false,
+            readExtracted = editor::extractedSnapshot,
             readEditor = editor::snapshot,
         )
         if (edit == null) {
             super.emitText(value)
             return
         }
+        applyEdit(edit)
+    }
+
+    fun applyEdit(edit: MyboardTextContext.TextReplacePlan) {
         val cursor = state.content.selection.min
-        editor.replaceText(
+        state.editor.replaceText(
             range = (cursor - edit.charsToDeleteBeforeCursor) until cursor,
             text = edit.textToInsert,
             newSelection = edit.newSelection,
@@ -202,6 +295,10 @@ private class PunctuationState(
 }
 
 private class PunctuationEditor(var text: String, private var selection: K3TextRange) : K3Editor {
+    var exposesAbsoluteCursor = true
+    var extractedReads = 0
+        private set
+
     override fun replaceText(range: IntRange, text: String, newSelection: K3TextRange, newComposition: K3TextRange?) {
         this.text = this.text.replaceRange(range.first, range.last + 1, text)
         selection = newSelection
@@ -214,7 +311,12 @@ private class PunctuationEditor(var text: String, private var selection: K3TextR
             textBefore = text.substring((selection.min - charsBefore).coerceAtLeast(0), selection.min),
             textSelected = text.substring(selection.min, selection.max),
         ),
-        selection = selection,
+        selection = selection.takeIf { exposesAbsoluteCursor },
         requestedBeforeChars = charsBefore,
     )
+
+    fun extractedSnapshot(charsBefore: Int): EditorTextSnapshot? {
+        extractedReads++
+        return PunctuationExtractedSnapshot.fromWindow(text, 0, selection.start, selection.end, -1, charsBefore)
+    }
 }
